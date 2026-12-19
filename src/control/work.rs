@@ -355,22 +355,43 @@ impl Work {
         self.drive(before, goal).await.map(Ok)
     }
 
+    /// Refresh the live foreground observation whenever `before` appears to
+    /// match the requested window (whether `before` came from cache or from
+    /// before async `list_windows()`), updating `Owner`'s progress baseline so
+    /// subsequent activation compares live pre-activation against post-activation.
+    async fn confirm_already_focused(
+        &mut self,
+        before: &mut Observation,
+        before_out: Option<&mut Observation>,
+        started_at: Instant,
+        matches: impl Fn(&Observation) -> bool,
+    ) -> Result<Option<ResultMsg>, ControlError> {
+        if !matches(before) {
+            return Ok(None);
+        }
+        *before = self.capture(self.capture_request.clone()).await?;
+        if let Some(baseline) = before_out {
+            *baseline = before.clone();
+        }
+        Ok(matches(before).then(|| {
+            ResultMsg::Verified(Evidence {
+                observation_id: before.observation_id,
+                verdict: Verdict::Confirmed {
+                    reason: "Window already focused".into(),
+                },
+                elapsed: started_at.elapsed(),
+            })
+        }))
+    }
+
     pub async fn execute(
         &mut self,
         update: Update,
         instant: bool,
         pin: Option<&ResolvedAction>,
-        had_cached_before: bool,
         before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
-        telemetry::scope_motion(self.execute_inner(
-            update,
-            instant,
-            pin,
-            had_cached_before,
-            before_out,
-        ))
-        .await
+        telemetry::scope_motion(self.execute_inner(update, instant, pin, before_out)).await
     }
 
     async fn execute_inner(
@@ -378,7 +399,6 @@ impl Work {
         update: Update,
         instant: bool,
         pin: Option<&ResolvedAction>,
-        had_cached_before: bool,
         before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
@@ -479,29 +499,22 @@ impl Work {
                         if let Some(candidates) = self.wait(self.desktop.list_windows()).await? {
                             match crate::desktop::focus::pick_focus_window(&candidates, &target) {
                                 crate::desktop::FocusMatch::Unique(chosen) => {
-                                    if before.active_window.as_ref().is_some_and(|active| {
-                                        active.id.eq_ignore_ascii_case(&chosen.id)
-                                    }) {
-                                        if had_cached_before {
-                                            before =
-                                                self.capture(self.capture_request.clone()).await?;
-                                            id = before.observation_id;
-                                            if let Some(baseline) = before_out {
-                                                *baseline = before.clone();
-                                            }
-                                        }
-                                        if before.active_window.as_ref().is_some_and(|active| {
-                                            active.id.eq_ignore_ascii_case(&chosen.id)
-                                        }) {
-                                            return Ok(ResultMsg::Verified(Evidence {
-                                                observation_id: id,
-                                                verdict: Verdict::Confirmed {
-                                                    reason: "Window already focused".into(),
-                                                },
-                                                elapsed: started_at.elapsed(),
-                                            }));
-                                        }
+                                    if let Some(confirmed) = self
+                                        .confirm_already_focused(
+                                            &mut before,
+                                            before_out,
+                                            started_at,
+                                            |obs| {
+                                                obs.active_window.as_ref().is_some_and(|active| {
+                                                    active.id.eq_ignore_ascii_case(&chosen.id)
+                                                })
+                                            },
+                                        )
+                                        .await?
+                                    {
+                                        return Ok(confirmed);
                                     }
+                                    id = before.observation_id;
                                     let activated = self
                                         .wait(self.desktop.focus_window_by_id(&chosen.id))
                                         .await?;
@@ -524,24 +537,18 @@ impl Work {
                                 }
                             }
                         } else {
-                            if native::focused(&before, &target) {
-                                if had_cached_before {
-                                    before = self.capture(self.capture_request.clone()).await?;
-                                    id = before.observation_id;
-                                    if let Some(baseline) = before_out {
-                                        *baseline = before.clone();
-                                    }
-                                }
-                                if native::focused(&before, &target) {
-                                    return Ok(ResultMsg::Verified(Evidence {
-                                        observation_id: id,
-                                        verdict: Verdict::Confirmed {
-                                            reason: "Window already focused".into(),
-                                        },
-                                        elapsed: started_at.elapsed(),
-                                    }));
-                                }
+                            if let Some(confirmed) = self
+                                .confirm_already_focused(
+                                    &mut before,
+                                    before_out,
+                                    started_at,
+                                    |obs| native::focused(obs, &target),
+                                )
+                                .await?
+                            {
+                                return Ok(confirmed);
                             }
+                            id = before.observation_id;
                             self.wait(native::launch("focus_window", &target)).await?;
                             predicate = Some(OsPredicate::WindowTitleContains(target));
                         }

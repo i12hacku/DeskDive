@@ -373,32 +373,91 @@ impl X11Desktop {
         let conn = &*self.conn;
         let atom =
             |name: &[u8]| -> XResult<u32> { Ok(conn.intern_atom(true, name)?.reply()?.atom) };
-        let property = |id, name: u32| -> XResult<Vec<u8>> {
+        let property_reply = |id, name: u32| -> XResult<Option<xproto::GetPropertyReply>> {
             if name == x11rb::NONE {
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            Ok(conn
-                .get_property(false, id, name, AtomEnum::ANY, 0, 4096)?
-                .reply()?
-                .value)
+            Ok(Some(
+                conn.get_property(false, id, name, AtomEnum::ANY, 0, 4096)?
+                    .reply()?,
+            ))
         };
         let mut id = conn.get_input_focus()?.reply()?.focus;
         if id <= 1 || id == self.root {
-            let value = property(self.root, atom(b"_NET_ACTIVE_WINDOW")?)?;
-            let Ok(bytes) = value.try_into() else {
+            let Some(reply) = property_reply(self.root, atom(b"_NET_ACTIVE_WINDOW")?)? else {
                 return Ok(None);
             };
-            id = u32::from_ne_bytes(bytes);
+            let Some(active) = reply.value32().and_then(|mut values| values.next()) else {
+                return Ok(None);
+            };
+            id = active;
+        }
+        if id <= 1 || id == self.root {
+            return Ok(None);
+        }
+        // Normalize focused child widgets to their managed _NET_CLIENT_LIST
+        // top-level client XID so post-activation ID verification matches
+        // list_windows(), even when a focus child carries its own title or WM_CLASS.
+        let managed_clients: Vec<Window> = {
+            let net_client_list = atom(b"_NET_CLIENT_LIST")?;
+            if net_client_list != x11rb::NONE {
+                let reply = conn
+                    .get_property(
+                        false,
+                        self.root,
+                        net_client_list,
+                        AtomEnum::WINDOW,
+                        0,
+                        u32::MAX,
+                    )?
+                    .reply()?;
+                let window_atom: u32 = AtomEnum::WINDOW.into();
+                if reply.type_ == window_atom && reply.format == 32 {
+                    reply.value32().into_iter().flatten().collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        let mut normalized_to_client = false;
+        if !managed_clients.is_empty() {
+            let mut cursor = id;
+            while cursor > 1 && cursor != self.root {
+                if managed_clients.contains(&cursor) {
+                    id = cursor;
+                    normalized_to_client = true;
+                    break;
+                }
+                let parent = conn.query_tree(cursor)?.reply()?.parent;
+                if parent == cursor {
+                    break;
+                }
+                cursor = parent;
+            }
         }
         let net_name = atom(b"_NET_WM_NAME")?;
         while id > 1 && id != self.root {
-            // Child widgets often own keyboard focus. Walk up to their client.
-            let mut title = property(id, net_name)?;
-            if title.is_empty() {
-                title = property(id, AtomEnum::WM_NAME.into())?;
+            // Child widgets often own keyboard focus. Walk up to their client
+            // when _NET_CLIENT_LIST did not already identify a managed ancestor.
+            let mut title = property_reply(id, net_name)?
+                .as_ref()
+                .and_then(decode_text_property);
+            if title.is_none() {
+                title = property_reply(id, AtomEnum::WM_NAME.into())?
+                    .as_ref()
+                    .and_then(decode_text_property);
             }
-            let class = property(id, AtomEnum::WM_CLASS.into())?;
-            if title.is_empty() && class.is_empty() {
+            let class_reply = property_reply(id, AtomEnum::WM_CLASS.into())?;
+            let (instance, class) = class_reply
+                .as_ref()
+                .filter(|reply| reply.format == 8)
+                .map_or((None, None), |reply| {
+                    crate::desktop::focus::parse_x11_wm_class(&reply.value)
+                });
+            let app = class.or(instance);
+            if !normalized_to_client && title.is_none() && app.is_none() {
                 let parent = conn.query_tree(id)?.reply()?.parent;
                 if parent > 1 && parent != self.root {
                     id = parent;
@@ -410,13 +469,8 @@ impl X11Desktop {
             return Ok(Some(WindowInfo {
                 editable: None, // WM_CLASS identifies the client, not its focused widget.
                 id: id.to_string(),
-                title: String::from_utf8_lossy(&title)
-                    .trim_end_matches('\0')
-                    .into(),
-                app: class
-                    .rsplit(|&c| c == 0)
-                    .find(|part| !part.is_empty())
-                    .map(|v| String::from_utf8_lossy(v).into_owned()),
+                title: title.unwrap_or_default(),
+                app,
                 bounds: Some(Rect {
                     x: pos.dst_x.into(),
                     y: pos.dst_y.into(),
@@ -502,31 +556,31 @@ impl X11Desktop {
                     continue;
                 }
             }
-            let mut raw_title = if let Some(net_cookie) = net_name {
+            let mut title = if let Some(net_cookie) = net_name {
                 let Some(reply) = skip_missing_window(net_cookie.reply())? else {
                     continue;
                 };
-                reply.value
+                decode_text_property(&reply)
             } else {
-                Vec::new()
+                None
             };
             let Some(wm_name_reply) = skip_missing_window(wm_name.reply())? else {
                 continue;
             };
-            if raw_title.is_empty() {
-                raw_title = wm_name_reply.value;
+            if title.is_none() {
+                title = decode_text_property(&wm_name_reply);
             }
             let Some(wm_class_reply) = skip_missing_window(wm_class.reply())? else {
                 continue;
             };
-            let title = String::from_utf8_lossy(&raw_title)
-                .trim_end_matches('\0')
-                .into_owned();
-            if title.trim().is_empty() {
+            let Some(title) = title.filter(|value| !value.trim().is_empty()) else {
                 continue;
-            }
-            let (instance, class) =
-                crate::desktop::focus::parse_x11_wm_class(&wm_class_reply.value);
+            };
+            let (instance, class) = if wm_class_reply.format == 8 {
+                crate::desktop::focus::parse_x11_wm_class(&wm_class_reply.value)
+            } else {
+                (None, None)
+            };
             candidates.push(FocusCandidate {
                 id: client.to_string(),
                 title,
@@ -549,6 +603,16 @@ impl X11Desktop {
             .check()
             .map_err(backend)
     }
+}
+
+fn decode_text_property(reply: &xproto::GetPropertyReply) -> Option<String> {
+    if reply.format != 8 || reply.value.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&reply.value)
+        .trim_end_matches('\0')
+        .to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 fn skip_missing_window<T>(
@@ -1384,6 +1448,19 @@ mod tests {
         let pill = make_client(Some(b"DeskDive Pill"), None, Some(b"deskdive\0DeskDive\0"))?;
         c.change_property32(PropMode::REPLACE, pill, pill_atom, AtomEnum::CARDINAL, &[1])?
             .check()?;
+        let malformed_net_name = make_client(
+            None,
+            Some(b"Fallback Title"),
+            Some(b"fallback\0FallbackApp\0"),
+        )?;
+        c.change_property32(
+            PropMode::REPLACE,
+            malformed_net_name,
+            net_wm_name,
+            AtomEnum::CARDINAL,
+            &[0],
+        )?
+        .check()?;
         let untitled = make_client(None, Some(b"   "), Some(b"empty\0Empty\0"))?;
         let disappeared = make_client(Some(b"Gone"), None, Some(b"gone\0Gone\0"))?;
         c.destroy_window(disappeared)?.check()?;
@@ -1398,6 +1475,7 @@ mod tests {
                 nautilus,
                 browser_vbox,
                 vbox,
+                malformed_net_name,
                 pill,
                 untitled,
                 disappeared,
@@ -1435,6 +1513,12 @@ mod tests {
                     app: Some("VirtualBox Machine".into()),
                     class: Some("VirtualBox Machine".into()),
                 },
+                FocusCandidate {
+                    id: malformed_net_name.to_string(),
+                    title: "Fallback Title".into(),
+                    app: Some("fallback".into()),
+                    class: Some("FallbackApp".into()),
+                },
             ]
         );
         assert_eq!(
@@ -1445,6 +1529,53 @@ mod tests {
             crate::desktop::focus::pick_focus_window(&candidates, "VirtualBox Machine"),
             FocusMatch::Unique(&candidates[3])
         );
+
+        // When keyboard focus lands on a named child widget inside a managed
+        // top-level client, active_window() must still report the managed
+        // _NET_CLIENT_LIST XID so post-activation ID verification matches.
+        let focus_child = c.generate_id()?;
+        c.create_window(
+            0,
+            focus_child,
+            nautilus,
+            10,
+            10,
+            40,
+            20,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        c.change_property8(
+            PropMode::REPLACE,
+            focus_child,
+            net_wm_name,
+            utf8_string,
+            b"Child Text Entry",
+        )?
+        .check()?;
+        c.change_property8(
+            PropMode::REPLACE,
+            focus_child,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"child\0ChildWidget\0",
+        )?
+        .check()?;
+        c.map_window(nautilus)?.check()?;
+        c.map_window(focus_child)?.check()?;
+        c.set_input_focus(xproto::InputFocus::PARENT, focus_child, x11rb::CURRENT_TIME)?
+            .check()?;
+        assert_eq!(c.get_input_focus()?.reply()?.focus, focus_child);
+
+        let active = desktop
+            .active_window()?
+            .expect("focused child must resolve to active managed window");
+        assert_eq!(active.id, nautilus.to_string());
+        assert_eq!(active.title, "Home");
+        assert_eq!(active.app.as_deref(), Some("org.gnome.Nautilus"));
         Ok(())
     }
 }

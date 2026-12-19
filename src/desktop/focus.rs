@@ -19,13 +19,6 @@ pub enum FocusMatch<'a> {
     None,
 }
 
-fn strip_exe_suffix(name: &str) -> Option<&str> {
-    let suffix_start = name.len().checked_sub(4)?;
-    name.as_bytes()[suffix_start..]
-        .eq_ignore_ascii_case(b".exe")
-        .then(|| &name[..suffix_start])
-}
-
 /// Extract the executable filename from a Windows or POSIX image path
 /// (for example `C:\Program Files\Google\Chrome\Application\chrome.exe` -> `chrome.exe`).
 pub fn executable_basename(path: &str) -> Option<String> {
@@ -36,21 +29,22 @@ pub fn executable_basename(path: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn app_matches(app: &str, target: &str) -> bool {
-    let app = app.trim();
-    if app.eq_ignore_ascii_case(target) {
+fn app_matches_lower(app_lower: &str, needle: &str) -> bool {
+    if app_lower == needle {
         return true;
     }
     // Windows executables (for example `Acme.Editor.Helper.exe`) match only
     // by full executable name or full stem, never by dot-delimited segments.
-    strip_exe_suffix(app).is_some_and(|stem| stem.eq_ignore_ascii_case(target))
+    app_lower
+        .strip_suffix(".exe")
+        .is_some_and(|stem| stem == needle)
 }
 
-fn title_suffix_matches(title: &str, target: &str) -> bool {
-    let title = title.trim_end();
+fn title_suffix_matches_lower(title_lower: &str, needle: &str) -> bool {
+    let title_lower = title_lower.trim_end();
     for sep in [" - ", " — ", " – ", " | "] {
-        if let Some((_, suffix)) = title.rsplit_once(sep)
-            && suffix.trim().eq_ignore_ascii_case(target)
+        if let Some((_, suffix)) = title_lower.rsplit_once(sep)
+            && suffix.trim() == needle
         {
             return true;
         }
@@ -73,31 +67,39 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
 
     for candidate in candidates {
         let title = candidate.title.trim();
-        let tier = if candidate.id.eq_ignore_ascii_case(target)
-            || (!title.is_empty() && title.eq_ignore_ascii_case(target))
-        {
-            Some(0)
-        } else if candidate
+        let title_lower = (!title.is_empty()).then(|| title.to_lowercase());
+        let app_lower = candidate
             .app
             .as_deref()
-            .is_some_and(|app| app_matches(app, target))
-            || candidate
-                .class
-                .as_deref()
-                .is_some_and(|class| class.trim().eq_ignore_ascii_case(target))
+            .map(|app| app.trim().to_lowercase());
+        let class_lower = candidate
+            .class
+            .as_deref()
+            .map(|class| class.trim().to_lowercase());
+        let tier = if candidate.id.eq_ignore_ascii_case(target)
+            || title_lower.as_deref() == Some(needle.as_str())
+        {
+            Some(0)
+        } else if app_lower
+            .as_deref()
+            .is_some_and(|app| app_matches_lower(app, &needle))
+            || class_lower.as_deref() == Some(needle.as_str())
         {
             Some(1)
-        } else if !title.is_empty() && title_suffix_matches(title, target) {
+        } else if title_lower
+            .as_deref()
+            .is_some_and(|title| title_suffix_matches_lower(title, &needle))
+        {
             Some(2)
-        } else if (!title.is_empty() && title.to_lowercase().contains(&needle))
-            || candidate
-                .app
+        } else if title_lower
+            .as_deref()
+            .is_some_and(|title| title.contains(&needle))
+            || app_lower
                 .as_deref()
-                .is_some_and(|app| app.to_lowercase().contains(&needle))
-            || candidate
-                .class
+                .is_some_and(|app| app.contains(&needle))
+            || class_lower
                 .as_deref()
-                .is_some_and(|class| class.to_lowercase().contains(&needle))
+                .is_some_and(|class| class.contains(&needle))
         {
             Some(3)
         } else {
@@ -492,6 +494,54 @@ mod tests {
         assert_eq!(
             pick_focus_window(&distinct_candidates, "Example Suite App"),
             FocusMatch::Unique(&distinct_candidates[2])
+        );
+    }
+
+    #[test]
+    fn focus_window_uses_unicode_case_folding_across_all_tiers() {
+        let title_vs_suffix = vec![
+            candidate("0x1", "Notes - éditeur", Some("chrome.exe"), None),
+            candidate("0x2", "Éditeur", Some("notes.exe"), None),
+        ];
+        assert_eq!(
+            pick_focus_window(&title_vs_suffix, "éditeur"),
+            FocusMatch::Unique(&title_vs_suffix[1])
+        );
+
+        let app_vs_suffix = vec![
+            candidate("0x3", "Notes - éditeur", Some("chrome.exe"), None),
+            candidate(
+                "0x4",
+                "Workspace",
+                Some("Éditeur.exe"),
+                Some("ÉditeurClass"),
+            ),
+        ];
+        assert_eq!(
+            pick_focus_window(&app_vs_suffix, "éditeur"),
+            FocusMatch::Unique(&app_vs_suffix[1])
+        );
+        assert_eq!(
+            pick_focus_window(&app_vs_suffix, "éditeurclass"),
+            FocusMatch::Unique(&app_vs_suffix[1])
+        );
+
+        let suffix_vs_substring = vec![
+            candidate("0x5", "Éditeur guide", Some("chrome.exe"), None),
+            candidate("0x6", "Notes - Éditeur", Some("notes.exe"), None),
+        ];
+        assert_eq!(
+            pick_focus_window(&suffix_vs_substring, "éditeur"),
+            FocusMatch::Unique(&suffix_vs_substring[1])
+        );
+
+        let cyrillic = vec![
+            candidate("0x7", "Заметки (help)", Some("chrome.exe"), None),
+            candidate("0x8", "ЗАМЕТКИ", Some("notes.exe"), None),
+        ];
+        assert_eq!(
+            pick_focus_window(&cyrillic, "заметки"),
+            FocusMatch::Unique(&cyrillic[1])
         );
     }
 }

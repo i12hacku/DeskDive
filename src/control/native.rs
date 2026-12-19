@@ -8,19 +8,28 @@ use url::Url;
 use super::*;
 
 pub(super) fn focused(observation: &Observation, target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let needle = target.to_lowercase();
     observation.active_window.as_ref().is_some_and(|window| {
-        !target.is_empty()
-            && (window.id == target
-                || window.title.eq_ignore_ascii_case(target)
-                || window
-                    .app
-                    .as_deref()
-                    .is_some_and(|app| app.eq_ignore_ascii_case(target)))
+        window.id.eq_ignore_ascii_case(target)
+            || window.title.trim().to_lowercase() == needle
+            || window
+                .app
+                .as_deref()
+                .is_some_and(|app| app.trim().to_lowercase() == needle)
     })
 }
 
+/// Validate a direct `focus_window` target (window title, app/class name, or
+/// window ID). Subprocess fallback paths still enforce stricter CLI argument
+/// checks inside [`launcher`].
 pub(super) fn validate_focus_target(target: &str) -> Result<(), ControlError> {
-    let _ = launcher("focus_window", target)?;
+    if target.trim().is_empty() || target.contains(|c: char| c.is_control() && c != '\t') {
+        return Err(ControlError::InvalidRequest("Invalid native target".into()));
+    }
     Ok(())
 }
 
@@ -372,6 +381,22 @@ mod tests {
         assert!(matches!(
             verify_focused_window_id(&missing, "0x200"),
             Verdict::Uncertain { .. }
+        ));
+    }
+
+    #[test]
+    fn validate_focus_target_allows_tabbed_titles_while_launcher_stays_strict() {
+        assert!(validate_focus_target("Ubuntu   24.04\t[Running]").is_ok());
+        assert!(validate_focus_target("- Notes").is_ok());
+        for bad in ["  ", "foo\nbar", "foo\rbar", "foo\0bar"] {
+            assert!(matches!(
+                validate_focus_target(bad),
+                Err(ControlError::InvalidRequest(_))
+            ));
+        }
+        assert!(matches!(
+            launcher("focus_window", "Ubuntu   24.04\t[Running]"),
+            Err(ControlError::InvalidRequest(_))
         ));
     }
 }
