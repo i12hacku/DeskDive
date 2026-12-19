@@ -1385,12 +1385,21 @@ impl Owner {
                 let acts = gate::acts_on_desktop(&update);
                 let is_move = matches!(update, Update::Ready(Action::Move { .. }));
                 let waits = matches!(update, Update::Ready(Action::Wait(_)));
-                let before = if acts {
+                let had_cached_before = work.last.is_some();
+                let mut before = if acts {
                     Some(work.before().await?)
                 } else {
                     None
                 };
-                let result = work.execute(update, instant, pin.as_ref()).await?;
+                let result = work
+                    .execute(
+                        update,
+                        instant,
+                        pin.as_ref(),
+                        had_cached_before,
+                        before.as_mut(),
+                    )
+                    .await?;
                 if instant {
                     work.last = None;
                     return Ok(result);

@@ -428,6 +428,115 @@ impl X11Desktop {
         Ok(None)
     }
 
+    fn enumerate_windows(&self) -> Result<Vec<FocusCandidate>, DesktopError> {
+        let conn = &*self.conn;
+        let intern = |name: &[u8]| -> Result<u32, DesktopError> {
+            Ok(conn
+                .intern_atom(true, name)
+                .map_err(backend)?
+                .reply()
+                .map_err(backend)?
+                .atom)
+        };
+        let net_client_list = intern(b"_NET_CLIENT_LIST")?;
+        if net_client_list == x11rb::NONE {
+            return Err(DesktopError::Unavailable(
+                "X11 window list (_NET_CLIENT_LIST) is unavailable".into(),
+            ));
+        }
+        let clients_reply = conn
+            .get_property(
+                false,
+                self.root,
+                net_client_list,
+                AtomEnum::WINDOW,
+                0,
+                u32::MAX,
+            )
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?;
+        let window_atom: u32 = AtomEnum::WINDOW.into();
+        if clients_reply.type_ != window_atom || clients_reply.format != 32 {
+            return Err(DesktopError::Unavailable(
+                "X11 window list (_NET_CLIENT_LIST) is unavailable".into(),
+            ));
+        }
+        let clients: Vec<Window> = clients_reply.value32().into_iter().flatten().collect();
+        if clients.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let net_wm_name = intern(b"_NET_WM_NAME")?;
+        let pill_atom = intern(PILL_ATOM)?;
+        let wm_name_atom: u32 = AtomEnum::WM_NAME.into();
+        let wm_class_atom: u32 = AtomEnum::WM_CLASS.into();
+
+        // Pipeline per-window property queries across all managed clients.
+        let mut requests = Vec::with_capacity(clients.len());
+        for client in clients {
+            let net_name = (net_wm_name != x11rb::NONE)
+                .then(|| conn.get_property(false, client, net_wm_name, AtomEnum::ANY, 0, 4096))
+                .transpose()
+                .map_err(backend)?;
+            let wm_name = conn
+                .get_property(false, client, wm_name_atom, AtomEnum::ANY, 0, 4096)
+                .map_err(backend)?;
+            let wm_class = conn
+                .get_property(false, client, wm_class_atom, AtomEnum::ANY, 0, 4096)
+                .map_err(backend)?;
+            let pill = (pill_atom != x11rb::NONE)
+                .then(|| conn.get_property(false, client, pill_atom, AtomEnum::CARDINAL, 0, 1))
+                .transpose()
+                .map_err(backend)?;
+            requests.push((client, net_name, wm_name, wm_class, pill));
+        }
+
+        let mut candidates = Vec::with_capacity(requests.len());
+        for (client, net_name, wm_name, wm_class, pill) in requests {
+            if let Some(pill_cookie) = pill {
+                let Some(pill_reply) = skip_missing_window(pill_cookie.reply())? else {
+                    continue;
+                };
+                if pill_reply.value32().and_then(|mut v| v.next()) == Some(1) {
+                    continue;
+                }
+            }
+            let mut raw_title = if let Some(net_cookie) = net_name {
+                let Some(reply) = skip_missing_window(net_cookie.reply())? else {
+                    continue;
+                };
+                reply.value
+            } else {
+                Vec::new()
+            };
+            let Some(wm_name_reply) = skip_missing_window(wm_name.reply())? else {
+                continue;
+            };
+            if raw_title.is_empty() {
+                raw_title = wm_name_reply.value;
+            }
+            let Some(wm_class_reply) = skip_missing_window(wm_class.reply())? else {
+                continue;
+            };
+            let title = String::from_utf8_lossy(&raw_title)
+                .trim_end_matches('\0')
+                .into_owned();
+            if title.trim().is_empty() {
+                continue;
+            }
+            let (instance, class) =
+                crate::desktop::focus::parse_x11_wm_class(&wm_class_reply.value);
+            candidates.push(FocusCandidate {
+                id: client.to_string(),
+                title,
+                app: instance,
+                class,
+            });
+        }
+        Ok(candidates)
+    }
+
     fn send_button(&self, detail: u8, pressed: bool) -> Result<(), DesktopError> {
         let event = if pressed {
             xproto::BUTTON_PRESS_EVENT
@@ -439,6 +548,20 @@ impl X11Desktop {
             .map_err(backend)?
             .check()
             .map_err(backend)
+    }
+}
+
+fn skip_missing_window<T>(
+    result: Result<T, x11rb::errors::ReplyError>,
+) -> Result<Option<T>, DesktopError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(x11rb::errors::ReplyError::X11Error(x))
+            if x.error_kind == x11rb::protocol::ErrorKind::Window =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(backend(err)),
     }
 }
 
@@ -533,26 +656,11 @@ impl Driver for X11Desktop {
         self.capabilities
     }
     async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
-        let output = tokio::process::Command::new("wmctrl")
-            .arg("-lx")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .output()
+        let desktop = self.clone();
+        tokio::task::spawn_blocking(move || desktop.enumerate_windows())
             .await
-            .map_err(|err| DesktopError::Unavailable(format!("wmctrl -lx failed: {err}")))?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let message = if detail.is_empty() {
-                format!("wmctrl -lx failed: {}", output.status)
-            } else {
-                format!("wmctrl -lx failed ({}): {detail}", output.status)
-            };
-            return Err(DesktopError::Backend(message));
-        }
-        Ok(Some(crate::desktop::focus::parse_wmctrl_list(
-            &String::from_utf8_lossy(&output.stdout),
-        )))
+            .map_err(|err| DesktopError::Backend(err.to_string()))?
+            .map(Some)
     }
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
         let target = crate::desktop::focus::format_wmctrl_window_id(id);
@@ -1155,6 +1263,188 @@ mod tests {
         c.unmap_window(app)?.check()?;
         assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == BLUE));
         check_windows(c, huds, true)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_window_list_and_errors() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_window_list_and_errors", "windows", "");
+        }
+        let (c, _) = x11rb::connect(None)?;
+        let desktop = X11Desktop::new()?;
+
+        // Without an EWMH _NET_CLIENT_LIST property, enumeration must fail
+        // explicitly at the driver boundary instead of degrading to Ok(None).
+        let err = DesktopBackend::list_windows(&desktop).await.unwrap_err();
+        assert!(
+            matches!(err, DesktopError::Unavailable(ref msg) if msg.contains("_NET_CLIENT_LIST")),
+            "expected missing _NET_CLIENT_LIST error, got: {err:?}"
+        );
+
+        let net_client_list = c.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        c.change_property8(
+            PropMode::REPLACE,
+            desktop.root,
+            net_client_list,
+            AtomEnum::STRING,
+            b"invalid-client-list",
+        )?
+        .check()?;
+        let err = DesktopBackend::list_windows(&desktop).await.unwrap_err();
+        assert!(
+            matches!(err, DesktopError::Unavailable(ref msg) if msg.contains("_NET_CLIENT_LIST")),
+            "expected malformed _NET_CLIENT_LIST error, got: {err:?}"
+        );
+
+        // An empty WINDOW-typed _NET_CLIENT_LIST is a valid empty desktop.
+        c.change_property32(
+            PropMode::REPLACE,
+            desktop.root,
+            net_client_list,
+            AtomEnum::WINDOW,
+            &[],
+        )?
+        .check()?;
+        assert_eq!(
+            DesktopBackend::list_windows(&desktop).await?,
+            Some(Vec::new())
+        );
+
+        let net_wm_name = c.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+        let utf8_string = c.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+        let pill_atom = c.intern_atom(false, PILL_ATOM)?.reply()?.atom;
+
+        let make_client = |net_title: Option<&[u8]>,
+                           legacy_title: Option<&[u8]>,
+                           wm_class: Option<&[u8]>|
+         -> XResult<Window> {
+            let win = c.generate_id()?;
+            c.create_window(
+                0,
+                win,
+                desktop.root,
+                0,
+                0,
+                100,
+                80,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+            if let Some(title) = net_title {
+                c.change_property8(PropMode::REPLACE, win, net_wm_name, utf8_string, title)?
+                    .check()?;
+            }
+            if let Some(title) = legacy_title {
+                c.change_property8(
+                    PropMode::REPLACE,
+                    win,
+                    AtomEnum::WM_NAME,
+                    AtomEnum::STRING,
+                    title,
+                )?
+                .check()?;
+            }
+            if let Some(class) = wm_class {
+                c.change_property8(
+                    PropMode::REPLACE,
+                    win,
+                    AtomEnum::WM_CLASS,
+                    AtomEnum::STRING,
+                    class,
+                )?
+                .check()?;
+            }
+            Ok(win)
+        };
+
+        let browser_nautilus = make_client(
+            Some(b"Notes - org.gnome.Nautilus"),
+            None,
+            Some(b"Navigator\0firefox\0"),
+        )?;
+        let nautilus = make_client(
+            Some(b"Home"),
+            None,
+            Some(b"org.gnome.Nautilus\0org.gnome.Nautilus\0"),
+        )?;
+        let browser_vbox = make_client(
+            Some(b"Notes - VirtualBox Machine"),
+            None,
+            Some(b"Navigator\0firefox\0"),
+        )?;
+        let vbox = make_client(
+            None,
+            Some(b"Ubuntu   24.04\t[Running]"),
+            Some(b"VirtualBox Machine\0VirtualBox Machine\0"),
+        )?;
+        let pill = make_client(Some(b"DeskDive Pill"), None, Some(b"deskdive\0DeskDive\0"))?;
+        c.change_property32(PropMode::REPLACE, pill, pill_atom, AtomEnum::CARDINAL, &[1])?
+            .check()?;
+        let untitled = make_client(None, Some(b"   "), Some(b"empty\0Empty\0"))?;
+        let disappeared = make_client(Some(b"Gone"), None, Some(b"gone\0Gone\0"))?;
+        c.destroy_window(disappeared)?.check()?;
+
+        c.change_property32(
+            PropMode::REPLACE,
+            desktop.root,
+            net_client_list,
+            AtomEnum::WINDOW,
+            &[
+                browser_nautilus,
+                nautilus,
+                browser_vbox,
+                vbox,
+                pill,
+                untitled,
+                disappeared,
+            ],
+        )?
+        .check()?;
+
+        let candidates = DesktopBackend::list_windows(&desktop)
+            .await?
+            .expect("X11 desktop supports window enumeration");
+        assert_eq!(
+            candidates,
+            vec![
+                FocusCandidate {
+                    id: browser_nautilus.to_string(),
+                    title: "Notes - org.gnome.Nautilus".into(),
+                    app: Some("Navigator".into()),
+                    class: Some("firefox".into()),
+                },
+                FocusCandidate {
+                    id: nautilus.to_string(),
+                    title: "Home".into(),
+                    app: Some("org.gnome.Nautilus".into()),
+                    class: Some("org.gnome.Nautilus".into()),
+                },
+                FocusCandidate {
+                    id: browser_vbox.to_string(),
+                    title: "Notes - VirtualBox Machine".into(),
+                    app: Some("Navigator".into()),
+                    class: Some("firefox".into()),
+                },
+                FocusCandidate {
+                    id: vbox.to_string(),
+                    title: "Ubuntu   24.04\t[Running]".into(),
+                    app: Some("VirtualBox Machine".into()),
+                    class: Some("VirtualBox Machine".into()),
+                },
+            ]
+        );
+        assert_eq!(
+            crate::desktop::focus::pick_focus_window(&candidates, "org.gnome.Nautilus"),
+            FocusMatch::Unique(&candidates[1])
+        );
+        assert_eq!(
+            crate::desktop::focus::pick_focus_window(&candidates, "VirtualBox Machine"),
+            FocusMatch::Unique(&candidates[3])
+        );
         Ok(())
     }
 }

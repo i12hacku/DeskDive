@@ -360,8 +360,17 @@ impl Work {
         update: Update,
         instant: bool,
         pin: Option<&ResolvedAction>,
+        had_cached_before: bool,
+        before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
-        telemetry::scope_motion(self.execute_inner(update, instant, pin)).await
+        telemetry::scope_motion(self.execute_inner(
+            update,
+            instant,
+            pin,
+            had_cached_before,
+            before_out,
+        ))
+        .await
     }
 
     async fn execute_inner(
@@ -369,6 +378,8 @@ impl Work {
         update: Update,
         instant: bool,
         pin: Option<&ResolvedAction>,
+        had_cached_before: bool,
+        before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled.into());
@@ -424,7 +435,6 @@ impl Work {
                 ));
             }
         }
-        let had_cached_before = self.last.is_some();
         let mut before = if instant && matches!(update, Update::Ready(Action::Key { .. })) {
             let fresh = if pin.is_some() {
                 self.before().await?
@@ -476,6 +486,9 @@ impl Work {
                                             before =
                                                 self.capture(self.capture_request.clone()).await?;
                                             id = before.observation_id;
+                                            if let Some(baseline) = before_out {
+                                                *baseline = before.clone();
+                                            }
                                         }
                                         if before.active_window.as_ref().is_some_and(|active| {
                                             active.id.eq_ignore_ascii_case(&chosen.id)
@@ -515,6 +528,9 @@ impl Work {
                                 if had_cached_before {
                                     before = self.capture(self.capture_request.clone()).await?;
                                     id = before.observation_id;
+                                    if let Some(baseline) = before_out {
+                                        *baseline = before.clone();
+                                    }
                                 }
                                 if native::focused(&before, &target) {
                                     return Ok(ResultMsg::Verified(Evidence {

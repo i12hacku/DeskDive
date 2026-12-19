@@ -71,7 +71,7 @@ fn window_process_name(hwnd: HWND) -> Option<String> {
     executable_basename(&full_path)
 }
 
-fn enumerate_visible_windows() -> Vec<FocusCandidate> {
+fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || is_window_cloaked(hwnd) {
@@ -104,10 +104,14 @@ fn enumerate_visible_windows() -> Vec<FocusCandidate> {
     }
 
     let mut out = Vec::new();
-    unsafe {
-        EnumWindows(Some(collect), (&raw mut out) as LPARAM);
+    let ok = unsafe { EnumWindows(Some(collect), (&raw mut out) as LPARAM) };
+    if ok == 0 {
+        return Err(DesktopError::Backend(format!(
+            "EnumWindows failed: {}",
+            std::io::Error::last_os_error()
+        )));
     }
-    out
+    Ok(out)
 }
 
 fn parse_hwnd_id(id: &str) -> Option<usize> {
@@ -171,7 +175,7 @@ pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, Deskto
     });
     let windows = rx
         .await
-        .map_err(|error| DesktopError::Backend(error.to_string()))?;
+        .map_err(|error| DesktopError::Backend(error.to_string()))??;
     Ok(Some(windows))
 }
 
@@ -216,21 +220,94 @@ mod tests {
     }
 
     #[test]
-    fn windows_enumeration_produces_process_names_for_own_windows() {
-        // Every non-empty app returned from our own process or standard desktop
-        // windows should be an executable name (ending in .exe) rather than a
-        // raw Win32 class name unless OpenProcess was denied.
-        let candidates = enumerate_visible_windows();
-        let has_exe = candidates.iter().any(|c| {
-            c.app.as_deref().is_some_and(|app| {
-                app.len() > 4 && app.as_bytes()[app.len() - 4..].eq_ignore_ascii_case(b".exe")
-            })
-        });
-        if !candidates.is_empty() {
+    fn windows_enumeration_produces_process_and_class_names_for_own_window() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, SetPropW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_POPUP, WS_VISIBLE,
+            },
+            core::w,
+        };
+
+        struct TempWindow(HWND);
+        impl Drop for TempWindow {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        let create_window = |title: &str| -> TempWindow {
+            let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    wide.as_ptr(),
+                    WS_POPUP | WS_VISIBLE,
+                    -32_000,
+                    -32_000,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
             assert!(
-                has_exe,
-                "expected at least one visible window with .exe process name, got: {candidates:?}"
+                !hwnd.is_null(),
+                "CreateWindowExW failed: {}",
+                std::io::Error::last_os_error()
+            );
+            TempWindow(hwnd)
+        };
+
+        let pid = std::process::id();
+        let own_title = format!("DeskDiveFocusEnumTest-{pid}");
+        let pill_title = format!("DeskDiveFocusPillTest-{pid}");
+        let own = create_window(&own_title);
+        let pill = create_window(&pill_title);
+        unsafe {
+            assert_ne!(
+                SetPropW(pill.0, PILL_PROPERTY, 1usize as HANDLE),
+                0,
+                "SetPropW failed: {}",
+                std::io::Error::last_os_error()
             );
         }
+
+        let candidates = enumerate_visible_windows().expect("EnumWindows should succeed");
+        let own_id = format!("{:p}", own.0);
+        let found = candidates
+            .iter()
+            .find(|c| c.id == own_id)
+            .unwrap_or_else(|| {
+                panic!("expected own test window {own_id} ({own_title}) in {candidates:?}")
+            });
+        let expected_exe = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("current test executable should have a filename");
+        assert_eq!(found.title, own_title);
+        assert!(
+            found
+                .app
+                .as_deref()
+                .is_some_and(|app| app.eq_ignore_ascii_case(&expected_exe)),
+            "expected executable basename {expected_exe:?}, got {:?}",
+            found.app
+        );
+        assert_eq!(found.class.as_deref(), Some("Static"));
+
+        let pill_id = format!("{:p}", pill.0);
+        assert!(
+            !candidates.iter().any(|c| c.id == pill_id),
+            "PILL_PROPERTY window {pill_id} must be excluded from enumeration"
+        );
     }
 }

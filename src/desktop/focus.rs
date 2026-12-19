@@ -1,7 +1,5 @@
 //! Shared window-ranking and cross-platform metadata helpers for `focus_window`.
 
-use crate::desktop::WindowInfo;
-
 /// Visible top-level window descriptor used for `focus_window` ranking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusCandidate {
@@ -9,20 +7,9 @@ pub struct FocusCandidate {
     pub title: String,
     pub app: Option<String>,
     /// Platform window class name when distinct from `app` (for example Win32
-    /// `MozillaWindowClass` alongside `firefox.exe`, preserving compatibility
-    /// with `Observation.active_window.app` on Windows).
+    /// `MozillaWindowClass` alongside `firefox.exe`, or X11 `WM_CLASS` class
+    /// alongside the instance name in `app`).
     pub class: Option<String>,
-}
-
-impl From<&WindowInfo> for FocusCandidate {
-    fn from(window: &WindowInfo) -> Self {
-        Self {
-            id: window.id.clone(),
-            title: window.title.clone(),
-            app: window.app.clone(),
-            class: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,20 +41,9 @@ fn app_matches(app: &str, target: &str) -> bool {
     if app.eq_ignore_ascii_case(target) {
         return true;
     }
-    if let Some(stem) = strip_exe_suffix(app) {
-        // Windows executables (for example `Acme.Editor.Helper.exe`) match only
-        // by full executable name or full stem — never by X11 dot segments.
-        return stem.eq_ignore_ascii_case(target);
-    }
-    // X11 WM_CLASS is formatted as two dot-separated tokens: "instance.Class"
-    // (for example "rustgis.RustGIS" or "Navigator.firefox").
-    if let Some((instance, class)) = app.split_once('.')
-        && !class.contains('.')
-    {
-        return (!instance.is_empty() && instance.eq_ignore_ascii_case(target))
-            || (!class.is_empty() && class.eq_ignore_ascii_case(target));
-    }
-    false
+    // Windows executables (for example `Acme.Editor.Helper.exe`) match only
+    // by full executable name or full stem, never by dot-delimited segments.
+    strip_exe_suffix(app).is_some_and(|stem| stem.eq_ignore_ascii_case(target))
 }
 
 fn title_suffix_matches(title: &str, target: &str) -> bool {
@@ -172,15 +148,19 @@ pub fn format_ambiguous(target: &str, matches: &[&FocusCandidate]) -> String {
     )
 }
 
-/// Normalize hexadecimal X11 window IDs from `wmctrl -lx` (`0x0000002a`) to
-/// decimal (`42`) so they match `Observation.active_window.id` on X11.
-pub fn normalize_x11_window_id(raw: &str) -> String {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
-        && let Ok(value) = u64::from_str_radix(hex, 16)
-    {
-        return value.to_string();
-    }
-    raw.to_string()
+/// Parse a raw X11 `WM_CLASS` property (`instance\0Class\0`) into separate
+/// `(instance, class)` fields without splitting on dots or whitespace.
+pub fn parse_x11_wm_class(raw: &[u8]) -> (Option<String>, Option<String>) {
+    let mut parts = raw.split(|&byte| byte == 0);
+    let instance = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned());
+    let class = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned());
+    (instance, class)
 }
 
 /// Format a normalized decimal X11 window ID for `wmctrl -i -a <id>`.
@@ -189,44 +169,6 @@ pub fn format_wmctrl_window_id(id: &str) -> String {
         return format!("0x{value:x}");
     }
     id.to_string()
-}
-
-fn take_field(input: &str) -> Option<(&str, &str)> {
-    let trimmed = input.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let end = trimmed.find([' ', '\t']).unwrap_or(trimmed.len());
-    Some((&trimmed[..end], &trimmed[end..]))
-}
-
-/// Parse `wmctrl -lx` output into normalized `FocusCandidate` entries,
-/// converting hex window IDs to decimal and preserving exact title whitespace
-/// (repeated spaces and tabs) after the single delimiter following the host.
-pub fn parse_wmctrl_list(output: &str) -> Vec<FocusCandidate> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim_end_matches('\r');
-            let (raw_id, rest) = take_field(line)?;
-            let (_desktop, rest) = take_field(rest)?;
-            let (wm_class, rest) = take_field(rest)?;
-            let (_host, rest) = take_field(rest)?;
-            let title = rest
-                .strip_prefix(' ')
-                .or_else(|| rest.strip_prefix('\t'))
-                .unwrap_or(rest);
-            if title.trim().is_empty() {
-                return None;
-            }
-            Some(FocusCandidate {
-                id: normalize_x11_window_id(raw_id),
-                title: title.to_string(),
-                app: (wm_class != "N/A").then(|| wm_class.to_string()),
-                class: None,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -437,43 +379,119 @@ mod tests {
     }
 
     #[test]
-    fn parse_wmctrl_list_normalizes_hex_ids_and_preserves_title_whitespace() {
-        let sample = "\
-0x0000002a  0 rustgis.RustGIS       workstation My   Window\tTitle  \n\
-0x04000007 -1 N/A                   N/A Top Panel\r\n\
-0x00000064  0 Navigator.firefox     host-1    Leading  and\ttabbed\n\
-0x00000065  0 empty.Empty           host-1    \n";
-
-        let parsed = parse_wmctrl_list(sample);
+    fn parse_x11_wm_class_preserves_dotted_and_spaced_instance_and_class() {
         assert_eq!(
-            parsed,
-            vec![
-                candidate("42", "My   Window\tTitle  ", Some("rustgis.RustGIS"), None),
-                candidate("67108871", "Top Panel", None, None),
-                candidate(
-                    "100",
-                    "   Leading  and\ttabbed",
-                    Some("Navigator.firefox"),
-                    None,
-                ),
-            ]
+            parse_x11_wm_class(b"org.gnome.Nautilus\0org.gnome.Nautilus\0"),
+            (
+                Some("org.gnome.Nautilus".into()),
+                Some("org.gnome.Nautilus".into())
+            )
         );
         assert_eq!(
-            pick_focus_window(&parsed, "42"),
-            FocusMatch::Unique(&parsed[0])
+            parse_x11_wm_class(b"VirtualBox Machine\0VirtualBox Machine\0"),
+            (
+                Some("VirtualBox Machine".into()),
+                Some("VirtualBox Machine".into())
+            )
         );
         assert_eq!(
-            pick_focus_window(&parsed, "RustGIS"),
-            FocusMatch::Unique(&parsed[0])
+            parse_x11_wm_class(b"Navigator\0firefox\0"),
+            (Some("Navigator".into()), Some("firefox".into()))
         );
         assert_eq!(
-            pick_focus_window(&parsed, "firefox"),
-            FocusMatch::Unique(&parsed[2])
+            parse_x11_wm_class(b"\0OnlyClass\0"),
+            (None, Some("OnlyClass".into()))
         );
         assert_eq!(
-            pick_focus_window(&parsed, "My   Window\tTitle"),
-            FocusMatch::Unique(&parsed[0])
+            parse_x11_wm_class(b"OnlyInstance\0"),
+            (Some("OnlyInstance".into()), None)
         );
+        assert_eq!(parse_x11_wm_class(b""), (None, None));
         assert_eq!(format_wmctrl_window_id("42"), "0x2a");
+    }
+
+    #[test]
+    fn x11_dotted_and_spaced_classes_outrank_competing_title_suffix_windows() {
+        let (firefox_instance, firefox_class) = parse_x11_wm_class(b"Navigator\0firefox\0");
+        let (nautilus_instance, nautilus_class) =
+            parse_x11_wm_class(b"org.gnome.Nautilus\0org.gnome.Nautilus\0");
+        let nautilus_candidates = vec![
+            FocusCandidate {
+                id: "100".into(),
+                title: "Notes - org.gnome.Nautilus".into(),
+                app: firefox_instance.clone(),
+                class: firefox_class.clone(),
+            },
+            FocusCandidate {
+                id: "42".into(),
+                title: "Home".into(),
+                app: nautilus_instance,
+                class: nautilus_class,
+            },
+        ];
+        assert_eq!(
+            pick_focus_window(&nautilus_candidates, "org.gnome.Nautilus"),
+            FocusMatch::Unique(&nautilus_candidates[1])
+        );
+        assert_eq!(
+            pick_focus_window(&nautilus_candidates, "42"),
+            FocusMatch::Unique(&nautilus_candidates[1])
+        );
+
+        let (vbox_instance, vbox_class) =
+            parse_x11_wm_class(b"VirtualBox Machine\0VirtualBox Machine\0");
+        let vbox_candidates = vec![
+            FocusCandidate {
+                id: "200".into(),
+                title: "Notes - VirtualBox Machine".into(),
+                app: firefox_instance.clone(),
+                class: firefox_class.clone(),
+            },
+            FocusCandidate {
+                id: "201".into(),
+                title: "Ubuntu   24.04\t[Running]".into(),
+                app: vbox_instance,
+                class: vbox_class,
+            },
+        ];
+        assert_eq!(
+            pick_focus_window(&vbox_candidates, "VirtualBox Machine"),
+            FocusMatch::Unique(&vbox_candidates[1])
+        );
+        assert_eq!(
+            pick_focus_window(&vbox_candidates, "Ubuntu   24.04\t[Running]"),
+            FocusMatch::Unique(&vbox_candidates[1])
+        );
+
+        let (distinct_instance, distinct_class) =
+            parse_x11_wm_class(b"com.example.App\0Example Suite App\0");
+        let distinct_candidates = vec![
+            FocusCandidate {
+                id: "300".into(),
+                title: "Notes - com.example.App".into(),
+                app: firefox_instance.clone(),
+                class: firefox_class.clone(),
+            },
+            FocusCandidate {
+                id: "301".into(),
+                title: "Notes - Example Suite App".into(),
+                app: firefox_instance,
+                class: firefox_class,
+            },
+            FocusCandidate {
+                id: "302".into(),
+                title: "Workspace".into(),
+                app: distinct_instance,
+                class: distinct_class,
+            },
+        ];
+        assert_eq!(
+            pick_focus_window(&distinct_candidates, "com.example.App"),
+            FocusMatch::Unique(&distinct_candidates[2])
+        );
+        assert_eq!(
+            pick_focus_window(&distinct_candidates, "Example Suite App"),
+            FocusMatch::Unique(&distinct_candidates[2])
+        );
     }
 }
