@@ -18,7 +18,9 @@ pub(in crate::models) enum Protocol {
         effort: Option<String>,
         disable_thinking: bool,
     },
-    Anthropic,
+    Anthropic {
+        thinking_budget: Option<u32>,
+    },
     Ollama {
         think: Option<Value>,
     },
@@ -29,7 +31,9 @@ pub(in crate::models) struct Reply {
     pub text: String,
     pub reasoning: Option<String>,
     pub calls: BTreeMap<u64, Call>,
+    pub blocks: BTreeMap<u64, anthropic::Block>,
     pub truncated: bool,
+    pub protocol_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -67,13 +71,15 @@ impl Chat {
                     disable_thinking: disable_thinking(profile),
                 }
             }
-            "anthropic" => Protocol::Anthropic,
+            "anthropic" => Protocol::Anthropic {
+                thinking_budget: anthropic::thinking_budget(profile)?,
+            },
             "ollama" => Protocol::Ollama {
                 think: ollama::think(profile)?,
             },
             _ => return Err(ModelError::Config("Unknown brain adapter".into())),
         };
-        let header = if matches!(protocol, Protocol::Anthropic) {
+        let header = if matches!(protocol, Protocol::Anthropic { .. }) {
             "x-api-key"
         } else {
             "authorization"
@@ -98,13 +104,13 @@ impl Codec for Protocol {
     const CHAT: bool = true;
 
     fn drain_usage(&self) -> bool {
-        !matches!(self, Self::Anthropic | Self::Ollama { .. })
+        !matches!(self, Self::Anthropic { .. } | Self::Ollama { .. })
     }
     fn user(&self, text: &str) -> Value {
         json!({"role":"user","content":text})
     }
     fn answers(&self, items: Vec<Value>) -> Vec<Value> {
-        if matches!(self, Self::Anthropic) {
+        if matches!(self, Self::Anthropic { .. }) {
             vec![json!({"role":"user","content":items})]
         } else {
             items
@@ -113,7 +119,9 @@ impl Codec for Protocol {
     fn merge_user(&self, last: &Value, first: &mut Value) -> Result<bool, ModelError> {
         // A completed Anthropic tool result already occupies the next user slot.
         // Stage the replacement until the provider reply passes validation.
-        if matches!(self, Protocol::Anthropic) && last["role"] == "user" && first["role"] == "user"
+        if matches!(self, Protocol::Anthropic { .. })
+            && last["role"] == "user"
+            && first["role"] == "user"
         {
             let mut blocks = last["content"]
                 .as_array()
@@ -131,7 +139,7 @@ impl Codec for Protocol {
     }
     fn answer(&self, call: &Call, result: &Value) -> Value {
         match self {
-            Protocol::Anthropic => {
+            Protocol::Anthropic { .. } => {
                 json!({"type":"tool_result","tool_use_id":call.id,"content":result.to_string()})
             }
             Protocol::Ollama { .. } => {
@@ -153,7 +161,7 @@ impl Codec for Protocol {
                 last["images"] = json!([data]);
                 return Ok(());
             }
-            Self::Anthropic => json!({"type":"image","source":{
+            Self::Anthropic { .. } => json!({"type":"image","source":{
                 "type":"base64","media_type":"image/jpeg","data":data
             }}),
             Self::DeepSeek(_) | Self::OpenAI { .. } => json!({"type":"image_url","image_url":{
@@ -191,7 +199,7 @@ impl Codec for Protocol {
                         }
                     }
                 }
-                Self::Anthropic => {
+                Self::Anthropic { .. } => {
                     if let Some(Value::Array(blocks)) = message.get_mut("content") {
                         let before = blocks.len();
                         blocks.retain(|part| part["type"] != "image");
@@ -231,11 +239,12 @@ impl Codec for Protocol {
                 .insert(0, json!({"role":"user","content":epoch.prefix}));
         }
         let path = match self {
-            Self::Anthropic => {
+            Self::Anthropic { thinking_budget } => {
                 return anthropic::request(
                     &cfg.transport,
                     payload,
                     declarations,
+                    *thinking_budget,
                     cfg.cache.anthropic_breakpoint == Some(true),
                 );
             }
@@ -277,7 +286,7 @@ impl Codec for Protocol {
     fn absorb(&self, reply: &mut Reply, record: Value) -> Result<bool, AttemptError> {
         let offset = reply.text.len();
         let done = match self {
-            Self::Anthropic => anthropic::absorb(reply, &record)?,
+            Self::Anthropic { .. } => anthropic::absorb(reply, &record)?,
             Self::Ollama { .. } => ollama::absorb(reply, &record)?,
             _ => openai_compat::absorb(reply, &record)?,
         };
@@ -294,13 +303,16 @@ impl Codec for Protocol {
         if reply.truncated {
             return Err(ModelError::Protocol("Incomplete chat completion".into()));
         }
+        if let Some(error) = &reply.protocol_error {
+            return Err(ModelError::Protocol(error.clone()));
+        }
         if !(completed || (done && (!reply.text.is_empty() || !reply.calls.is_empty()))) {
             return Err(ModelError::Protocol(
                 "Chat stream ended before completion".into(),
             ));
         }
         let mut assistant = match self {
-            Self::Anthropic => anthropic::assistant(&reply),
+            Self::Anthropic { .. } => anthropic::assistant(&reply)?,
             Self::Ollama { .. } => ollama::assistant(&reply)?,
             _ => openai_compat::assistant(&reply),
         };

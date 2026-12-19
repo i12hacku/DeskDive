@@ -51,10 +51,18 @@ hud_scale = 1.0
 # api_key_env = "OPENAI_API_KEY"
 
 # Anthropic Messages (explicit model ID required):
+# `thinking = true` enables manual extended thinking with a token budget for
+# Claude models that support it. Adaptive-thinking models should leave it unset;
+# `thinking = false` omits the field and does not force thinking off on models
+# that think by default.
+# reasoning_effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+# selects the thinking budget.
 # [providers.claude]
 # kind = "anthropic"
 # model = "<your-model-id>"
 # api_key_env = "ANTHROPIC_API_KEY"
+# thinking = true
+# reasoning_effort = "medium"
 
 # Gemini HTTP (explicit model ID required):
 # [providers.gemini_http]
