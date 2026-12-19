@@ -532,6 +532,42 @@ impl Driver for X11Desktop {
     fn caps(&self) -> Capabilities {
         self.capabilities
     }
+    async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
+        let Ok(output) = tokio::process::Command::new("wmctrl")
+            .arg("-lx")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+        else {
+            return Ok(None);
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(crate::desktop::focus::parse_wmctrl_list(
+            &String::from_utf8_lossy(&output.stdout),
+        )))
+    }
+    async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
+        let target = crate::desktop::focus::format_wmctrl_window_id(id);
+        let status = tokio::process::Command::new("wmctrl")
+            .args(["-i", "-a", &target])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .map_err(|err| DesktopError::Unavailable(err.to_string()))?;
+        if !status.success() {
+            return Err(DesktopError::Backend(format!(
+                "focus_window failed: {status}"
+            )));
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

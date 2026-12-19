@@ -19,304 +19,30 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct FocusCandidate {
-    pub id: String,
-    pub title: String,
-    pub app: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum FocusMatch<'a> {
-    Unique(&'a FocusCandidate),
-    Ambiguous(Vec<&'a FocusCandidate>),
-    None,
-}
-
-pub(super) enum FocusOutcome {
-    Focused(Option<String>),
-    Ambiguous(String),
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn app_matches(app: &str, target: &str) -> bool {
-    let app = app.trim();
-    if app.eq_ignore_ascii_case(target) {
-        return true;
-    }
-    if let Some(stem) = app
-        .strip_suffix(".exe")
-        .or_else(|| app.strip_suffix(".EXE"))
-        && stem.eq_ignore_ascii_case(target)
-    {
-        return true;
-    }
-    // X11 WM_CLASS is often "instance.Class" (e.g. "rustgis.RustGIS").
-    app.rsplit('.')
-        .next()
-        .is_some_and(|segment| segment.eq_ignore_ascii_case(target))
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn title_suffix_matches(title: &str, target: &str) -> bool {
-    let title = title.trim_end();
-    for sep in [" - ", " — ", " – ", " | "] {
-        if let Some((_, suffix)) = title.rsplit_once(sep)
-            && suffix.trim().eq_ignore_ascii_case(target)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Rank visible window candidates so an exact title, app name, or title suffix
-/// wins over incidental substring matches (for example another app whose title
-/// mentions the target), and ties at the best tier are reported as ambiguous.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(super) fn pick_focus_window<'a>(
-    candidates: &'a [FocusCandidate],
-    target: &str,
-) -> FocusMatch<'a> {
-    let target = target.trim();
-    if target.is_empty() {
-        return FocusMatch::None;
-    }
-    let needle = target.to_lowercase();
-    let mut best_tier: Option<u8> = None;
-    let mut matches: Vec<&'a FocusCandidate> = Vec::new();
-
-    for candidate in candidates {
-        let title = candidate.title.trim();
-        let tier = if candidate.id == target
-            || (!title.is_empty() && title.eq_ignore_ascii_case(target))
-        {
-            Some(0)
-        } else if candidate
-            .app
-            .as_deref()
-            .is_some_and(|app| app_matches(app, target))
-        {
-            Some(1)
-        } else if !title.is_empty() && title_suffix_matches(title, target) {
-            Some(2)
-        } else if !title.is_empty() && title.to_lowercase().contains(&needle) {
-            Some(3)
-        } else {
-            None
-        };
-
-        let Some(tier) = tier else {
-            continue;
-        };
-        match best_tier {
-            None => {
-                best_tier = Some(tier);
-                matches.push(candidate);
-            }
-            Some(best) if tier < best => {
-                best_tier = Some(tier);
-                matches.clear();
-                matches.push(candidate);
-            }
-            Some(best) if tier == best => {
-                matches.push(candidate);
-            }
-            Some(_) => {}
-        }
-    }
-
-    match matches.len() {
-        0 => FocusMatch::None,
-        1 => FocusMatch::Unique(matches[0]),
-        _ => FocusMatch::Ambiguous(matches),
-    }
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn format_ambiguous(target: &str, matches: &[&FocusCandidate]) -> String {
-    let listed: Vec<String> = matches
-        .iter()
-        .take(5)
-        .map(|candidate| format!("\"{}\"", candidate.title))
-        .collect();
-    let extra = if matches.len() > 5 {
-        format!(" (+{} more)", matches.len() - 5)
-    } else {
-        String::new()
-    };
-    format!(
-        "Ambiguous focus_window target \"{target}\"; matching windows: {}{extra}. Pass a more exact window title.",
-        listed.join(", ")
-    )
-}
-
-#[cfg(target_os = "windows")]
-fn windows_visible_candidates() -> Vec<(isize, FocusCandidate)> {
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM},
-        UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetPropW, GetWindowTextLengthW, GetWindowTextW,
-            IsWindowVisible,
-        },
-    };
-
-    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            if !GetPropW(hwnd, crate::desktop::win32::PILL_PROPERTY).is_null() {
-                return 1;
-            }
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 {
-                return 1;
-            }
-            let mut title_buf = vec![0u16; len as usize + 1];
-            let written = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-            if written <= 0 {
-                return 1;
-            }
-            let title = String::from_utf16_lossy(&title_buf[..written as usize]);
-            let mut class_buf = [0u16; 256];
-            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-            let app =
-                (class_len > 0).then(|| String::from_utf16_lossy(&class_buf[..class_len as usize]));
-            let out = &mut *(data as *mut Vec<(isize, FocusCandidate)>);
-            out.push((
-                hwnd as isize,
-                FocusCandidate {
-                    id: format!("{hwnd:p}"),
-                    title,
-                    app,
-                },
-            ));
-        }
-        1
-    }
-
-    let mut out = Vec::new();
-    unsafe {
-        EnumWindows(Some(collect), (&raw mut out) as LPARAM);
-    }
-    out
-}
-
-#[cfg(target_os = "windows")]
-fn try_activate_hwnd(hwnd_raw: isize) -> bool {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        },
-    };
-    let hwnd = hwnd_raw as HWND;
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn parse_wmctrl_list(output: &str) -> Vec<FocusCandidate> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let id = parts.next()?;
-            let _desktop = parts.next()?;
-            let wm_class = parts.next()?;
-            let _host = parts.next()?;
-            let title = parts.collect::<Vec<_>>().join(" ");
-            if title.is_empty() {
-                return None;
-            }
-            Some(FocusCandidate {
-                id: id.to_string(),
-                title,
-                app: (wm_class != "N/A").then(|| wm_class.to_string()),
-            })
-        })
-        .collect()
-}
-
-pub(super) async fn focus_window(target: &str) -> Result<FocusOutcome, ControlError> {
+pub(super) fn validate_focus_target(target: &str) -> Result<(), ControlError> {
     let _ = launcher("focus_window", target)?;
-    #[cfg(target_os = "windows")]
-    {
-        let entries = windows_visible_candidates();
-        let candidates: Vec<FocusCandidate> = entries.iter().map(|(_, c)| c.clone()).collect();
-        match pick_focus_window(&candidates, target) {
-            FocusMatch::Unique(chosen) => {
-                let title = chosen.title.clone();
-                let hwnd_raw = entries
-                    .iter()
-                    .find(|(_, c)| c.id == chosen.id)
-                    .map(|(hwnd, _)| *hwnd);
-                if hwnd_raw.is_none_or(|hwnd| !try_activate_hwnd(hwnd)) {
-                    launch("focus_window", &title).await?;
-                }
-                Ok(FocusOutcome::Focused(Some(title)))
-            }
-            FocusMatch::Ambiguous(matches) => {
-                Ok(FocusOutcome::Ambiguous(format_ambiguous(target, &matches)))
-            }
-            FocusMatch::None => Err(DesktopError::Backend(format!(
-                "focus_window failed: no window matches \"{target}\""
-            ))
-            .into()),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(output) = Command::new("wmctrl")
-            .arg("-lx")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            && output.status.success()
-        {
-            let candidates = parse_wmctrl_list(&String::from_utf8_lossy(&output.stdout));
-            return match pick_focus_window(&candidates, target) {
-                FocusMatch::Unique(chosen) => {
-                    let status = Command::new("wmctrl")
-                        .args(["-i", "-a", &chosen.id])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .kill_on_drop(true)
-                        .status()
-                        .await
-                        .map_err(|err| DesktopError::Unavailable(err.to_string()))?;
-                    if !status.success() {
-                        return Err(DesktopError::Backend(format!(
-                            "focus_window failed: {status}"
-                        ))
-                        .into());
-                    }
-                    Ok(FocusOutcome::Focused(Some(chosen.title.clone())))
-                }
-                FocusMatch::Ambiguous(matches) => {
-                    Ok(FocusOutcome::Ambiguous(format_ambiguous(target, &matches)))
-                }
-                FocusMatch::None => Err(DesktopError::Backend(format!(
-                    "focus_window failed: no window matches \"{target}\""
-                ))
-                .into()),
-            };
-        }
-        launch("focus_window", target).await?;
-        Ok(FocusOutcome::Focused(None))
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        launch("focus_window", target).await?;
-        Ok(FocusOutcome::Focused(None))
+    Ok(())
+}
+
+/// Verify that post-activation focus actually landed on the exact resolved
+/// window ID, rejecting wrong windows even when their title matches or
+/// contains the requested name.
+pub(super) fn verify_focused_window_id(observation: &Observation, expected_id: &str) -> Verdict {
+    match &observation.active_window {
+        Some(window) if window.id.eq_ignore_ascii_case(expected_id) => Verdict::Confirmed {
+            reason: "Window focused".into(),
+        },
+        Some(window) => Verdict::Contradicted {
+            reason: format!(
+                "Expected window {expected_id} to be focused, but active window is \"{}\" ({})",
+                window.title, window.id
+            ),
+        },
+        None => Verdict::Uncertain {
+            reason: format!(
+                "Expected window {expected_id} to be focused, but active window was unavailable"
+            ),
+        },
     }
 }
 
@@ -429,6 +155,26 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::WindowInfo;
+    use image::RgbaImage;
+    use tokio::time::Instant;
+
+    fn observation_with_window(window: Option<WindowInfo>) -> Observation {
+        Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            },
+            frame: Arc::new(RgbaImage::new(64, 48)),
+            monitors: Vec::new(),
+            active_window: window,
+            pointer: None,
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -585,110 +331,47 @@ mod tests {
     }
 
     #[test]
-    fn focus_window_prefers_app_or_title_suffix_over_incidental_substring() {
-        let candidates = vec![
-            FocusCandidate {
-                id: "0x1".into(),
-                title: "Working on RustGIS bug - AI Client".into(),
-                app: Some("AIClient".into()),
-            },
-            FocusCandidate {
-                id: "0x2".into(),
-                title: "Untitled - RustGIS".into(),
-                app: Some("eframe".into()),
-            },
-        ];
-        assert_eq!(
-            pick_focus_window(&candidates, "RustGIS"),
-            FocusMatch::Unique(&candidates[1])
-        );
-
-        let editor_candidates = vec![
-            FocusCandidate {
-                id: "0x3".into(),
-                title: "Editor tips".into(),
-                app: Some("Chrome".into()),
-            },
-            FocusCandidate {
-                id: "0x4".into(),
-                title: "Notes - Editor".into(),
-                app: Some("Notepad".into()),
-            },
-        ];
-        assert_eq!(
-            pick_focus_window(&editor_candidates, "Editor"),
-            FocusMatch::Unique(&editor_candidates[1])
-        );
-    }
-
-    #[test]
-    fn focus_window_prefers_exact_title_and_app_name_over_suffix() {
-        let candidates = vec![
-            FocusCandidate {
-                id: "0x1".into(),
-                title: "Notes - RustGIS".into(),
-                app: Some("Notepad".into()),
-            },
-            FocusCandidate {
-                id: "0x2".into(),
-                title: "Workspace".into(),
-                app: Some("RustGIS.exe".into()),
-            },
-        ];
-        assert_eq!(
-            pick_focus_window(&candidates, "RustGIS"),
-            FocusMatch::Unique(&candidates[1])
-        );
-
-        assert_eq!(
-            pick_focus_window(&candidates, "Notes - RustGIS"),
-            FocusMatch::Unique(&candidates[0])
-        );
-    }
-
-    #[test]
-    fn focus_window_reports_ambiguity_when_multiple_windows_tie_at_best_tier() {
-        let suffix_tie = vec![
-            FocusCandidate {
-                id: "0x1".into(),
-                title: "Doc A - Editor".into(),
-                app: Some("App".into()),
-            },
-            FocusCandidate {
-                id: "0x2".into(),
-                title: "Doc B - Editor".into(),
-                app: Some("App".into()),
-            },
-        ];
-        match pick_focus_window(&suffix_tie, "Editor") {
-            FocusMatch::Ambiguous(matches) => {
-                assert_eq!(matches.len(), 2);
-                let message = format_ambiguous("Editor", &matches);
-                assert!(message.contains("Doc A - Editor"), "{message}");
-                assert!(message.contains("Doc B - Editor"), "{message}");
-            }
-            other => panic!("expected Ambiguous, got {other:?}"),
-        }
-
-        let substring_tie = vec![
-            FocusCandidate {
-                id: "0x3".into(),
-                title: "Editor tips - Browser".into(),
-                app: Some("Browser".into()),
-            },
-            FocusCandidate {
-                id: "0x4".into(),
-                title: "Editor guide - Browser".into(),
-                app: Some("Browser".into()),
-            },
-        ];
+    fn verify_focused_window_id_rejects_wrong_instance_even_with_matching_title() {
+        let exact = observation_with_window(Some(WindowInfo {
+            id: "0x200".into(),
+            title: "Editor".into(),
+            app: Some("editor.exe".into()),
+            editable: None,
+            bounds: None,
+        }));
         assert!(matches!(
-            pick_focus_window(&substring_tie, "Editor"),
-            FocusMatch::Ambiguous(ref m) if m.len() == 2
+            verify_focused_window_id(&exact, "0x200"),
+            Verdict::Confirmed { .. }
         ));
-        assert_eq!(
-            pick_focus_window(&substring_tie, "Missing"),
-            FocusMatch::None
-        );
+
+        let same_title_other_id = observation_with_window(Some(WindowInfo {
+            id: "0x100".into(),
+            title: "Editor".into(),
+            app: Some("editor.exe".into()),
+            editable: None,
+            bounds: None,
+        }));
+        assert!(matches!(
+            verify_focused_window_id(&same_title_other_id, "0x200"),
+            Verdict::Contradicted { .. }
+        ));
+
+        let substring_title_other_id = observation_with_window(Some(WindowInfo {
+            id: "0x101".into(),
+            title: "Editor tips".into(),
+            app: Some("chrome.exe".into()),
+            editable: None,
+            bounds: None,
+        }));
+        assert!(matches!(
+            verify_focused_window_id(&substring_title_other_id, "0x200"),
+            Verdict::Contradicted { .. }
+        ));
+
+        let missing = observation_with_window(None);
+        assert!(matches!(
+            verify_focused_window_id(&missing, "0x200"),
+            Verdict::Uncertain { .. }
+        ));
     }
 }

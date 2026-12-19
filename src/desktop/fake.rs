@@ -18,6 +18,7 @@ struct State {
     desktop: Rect,
     frame: RgbaImage,
     active_window: Option<WindowInfo>,
+    windows: Option<Vec<FocusCandidate>>,
     pointer: (i32, i32),
     buttons: [bool; 2],
     recorded: Vec<Primitive>,
@@ -55,6 +56,7 @@ impl FakeDesktop {
                 desktop,
                 frame: RgbaImage::new(desktop.width, desktop.height),
                 active_window: None,
+                windows: None,
                 pointer: (desktop.x, desktop.y),
                 buttons: [false; 2],
                 recorded: Vec::new(),
@@ -86,6 +88,10 @@ impl FakeDesktop {
 
     pub fn set_active_window(&self, window: Option<WindowInfo>) {
         self.state.lock().unwrap().active_window = window;
+    }
+
+    pub fn set_windows(&self, windows: Option<Vec<FocusCandidate>>) {
+        self.state.lock().unwrap().windows = windows;
     }
 
     /// All actionable slots, including those whose pixels have been evicted.
@@ -256,5 +262,30 @@ impl Driver for FakeDesktop {
 
     fn record(&self, primitive: Primitive) {
         self.state.lock().unwrap().recorded.push(primitive);
+    }
+
+    async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
+        Ok(self.state.lock().unwrap().windows.clone())
+    }
+
+    async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
+        let mut state = self.state.lock().unwrap();
+        let Some(windows) = &state.windows else {
+            return Ok(false);
+        };
+        let Some(chosen) = windows.iter().find(|w| w.id.eq_ignore_ascii_case(id)) else {
+            return Err(DesktopError::Backend(format!(
+                "focus_window failed: unknown window {id}"
+            )));
+        };
+        let bounds = state.desktop;
+        state.active_window = Some(WindowInfo {
+            id: chosen.id.clone(),
+            title: chosen.title.clone(),
+            app: chosen.app.clone(),
+            editable: None,
+            bounds: Some(bounds),
+        });
+        Ok(true)
     }
 }

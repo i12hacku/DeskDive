@@ -346,6 +346,16 @@ impl DesktopBackend for ActionFeedback {
     fn capture_backend(&self) -> Option<&'static str> {
         self.desktop.capture_backend()
     }
+
+    fn list_windows(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<Vec<crate::desktop::FocusCandidate>>, DesktopError>> {
+        self.desktop.list_windows()
+    }
+
+    fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        self.desktop.focus_window_by_id(id)
+    }
 }
 
 // Never echo a run of printable keys, even if it was submitted as a chord.

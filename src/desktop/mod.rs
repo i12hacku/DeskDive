@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 mod driver;
 pub mod fake;
+pub mod focus;
 mod geometry;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod kwin;
@@ -28,6 +29,7 @@ pub mod x11;
 pub use driver::FRAME_HISTORY_BYTES;
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
+pub use focus::{FocusCandidate, FocusMatch};
 pub use geometry::{CoordinateMapper, LogicalPoint};
 #[cfg(target_os = "macos")]
 pub use macos::MacDesktop;
@@ -144,6 +146,16 @@ pub trait DesktopBackend: Send + Sync {
     /// Name of the capture helper, when one is used, for diagnostics.
     fn capture_backend(&self) -> Option<&'static str> {
         None
+    }
+    /// Visible top-level windows available for `focus_window` ranking.
+    /// Returns `Ok(None)` when the backend does not support window enumeration.
+    fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Activate a window previously returned by `list_windows` by exact ID.
+    /// Returns `Ok(false)` when direct window-ID activation is unavailable.
+    fn focus_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        Box::pin(async { Ok(false) })
     }
 }
 

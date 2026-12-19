@@ -71,6 +71,17 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn capture_backend(&self) -> Option<&'static str> {
         None
     }
+    fn list_windows(
+        &self,
+    ) -> impl Future<Output = Result<Option<Vec<FocusCandidate>>, DesktopError>> + Send {
+        async { Ok(None) }
+    }
+    fn focus_window_by_id(
+        &self,
+        _id: &str,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
     fn record(&self, _primitive: Primitive) {}
 }
 
@@ -598,6 +609,15 @@ impl<D: Driver> DesktopBackend for D {
 
     fn capture_backend(&self) -> Option<&'static str> {
         Driver::capture_backend(self)
+    }
+
+    fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
+        Box::pin(Driver::list_windows(self))
+    }
+
+    fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        let id = id.to_owned();
+        Box::pin(async move { Driver::focus_window_by_id(self, &id).await })
     }
 }
 

@@ -1,0 +1,229 @@
+//! Win32 visible-window enumeration and exact-HWND activation.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetPropW, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+        SetForegroundWindow, ShowWindow,
+    },
+};
+
+use super::{DesktopError, PILL_PROPERTY, window_class};
+use crate::desktop::focus::{FocusCandidate, executable_basename};
+
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
+const FOREGROUND_SETTLE_POLL: Duration = Duration::from_millis(10);
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+fn window_process_name(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 1024];
+    let mut len = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full_path = String::from_utf16_lossy(&buffer[..len as usize]);
+    executable_basename(&full_path)
+}
+
+fn enumerate_visible_windows() -> Vec<FocusCandidate> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || is_window_cloaked(hwnd) {
+                return 1;
+            }
+            if !GetPropW(hwnd, PILL_PROPERTY).is_null() {
+                return 1;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return 1;
+            }
+            let mut title_buf = vec![0u16; len as usize + 1];
+            let written = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            if written <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..written as usize]);
+            let app = window_process_name(hwnd).or_else(|| window_class(hwnd));
+            let out = &mut *(data as *mut Vec<FocusCandidate>);
+            out.push(FocusCandidate {
+                id: format!("{hwnd:p}"),
+                title,
+                app,
+            });
+        }
+        1
+    }
+
+    let mut out = Vec::new();
+    unsafe {
+        EnumWindows(Some(collect), (&raw mut out) as LPARAM);
+    }
+    out
+}
+
+fn parse_hwnd_id(id: &str) -> Option<usize> {
+    let trimmed = id.trim();
+    let value = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        usize::from_str_radix(hex, 16).ok()?
+    } else {
+        trimmed.parse::<usize>().ok()?
+    };
+    (value != 0).then_some(value)
+}
+
+fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, DesktopError> {
+    let hwnd = raw as HWND;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(DesktopError::Cancelled);
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return Err(DesktopError::Backend(format!(
+                "focus_window failed: window {id} is no longer open"
+            )));
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd) == 0 {
+            return Err(DesktopError::Backend(format!(
+                "focus_window failed: could not activate window {id}"
+            )));
+        }
+    }
+    // SetForegroundWindow can settle asynchronously; wait briefly for the
+    // foreground handle to reflect the target before post-activation capture.
+    let deadline = Instant::now() + FOREGROUND_SETTLE_TIMEOUT;
+    while unsafe { GetForegroundWindow() } != hwnd && Instant::now() < deadline {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DesktopError::Cancelled);
+        }
+        std::thread::sleep(FOREGROUND_SETTLE_POLL);
+    }
+    Ok(true)
+}
+
+pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancelled.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        if !tx.is_closed() && !cancelled.load(Ordering::Acquire) {
+            let _ = tx.send(enumerate_visible_windows());
+        }
+    });
+    let windows = rx
+        .await
+        .map_err(|error| DesktopError::Backend(error.to_string()))?;
+    Ok(Some(windows))
+}
+
+pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
+    let raw = parse_hwnd_id(id)
+        .ok_or_else(|| DesktopError::InvalidInput(format!("Invalid Windows window ID: {id}")))?;
+    let id_owned = id.to_owned();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancelled.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        if !tx.is_closed() && !cancelled.load(Ordering::Acquire) {
+            let _ = tx.send(activate_hwnd(raw, &id_owned, &cancelled));
+        }
+    });
+    rx.await
+        .map_err(|error| DesktopError::Backend(error.to_string()))?
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> HANDLE;
+    fn QueryFullProcessImageNameW(
+        process: HANDLE,
+        flags: u32,
+        exe_name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hwnd_id_accepts_pointer_hex_and_rejects_zero_or_garbage() {
+        assert_eq!(parse_hwnd_id("0x1a2b"), Some(0x1a2b));
+        assert_eq!(parse_hwnd_id("0x0000000000010204"), Some(0x10204));
+        assert_eq!(parse_hwnd_id("42"), Some(42));
+        assert_eq!(parse_hwnd_id("0x0"), None);
+        assert_eq!(parse_hwnd_id("not-a-handle"), None);
+    }
+
+    #[test]
+    fn windows_enumeration_produces_process_names_for_own_windows() {
+        // Every non-empty app returned from our own process or standard desktop
+        // windows should be an executable name (ending in .exe) rather than a
+        // raw Win32 class name unless OpenProcess was denied.
+        let candidates = enumerate_visible_windows();
+        let has_exe = candidates.iter().any(|c| {
+            c.app.as_deref().is_some_and(|app| {
+                app.len() > 4 && app.as_bytes()[app.len() - 4..].eq_ignore_ascii_case(b".exe")
+            })
+        });
+        if !candidates.is_empty() {
+            assert!(
+                has_exe,
+                "expected at least one visible window with .exe process name, got: {candidates:?}"
+            );
+        }
+    }
+}
