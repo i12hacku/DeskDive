@@ -471,11 +471,25 @@ impl Work {
                             elapsed: started_at.elapsed(),
                         }));
                     }
-                    name @ ("open_url" | "launch_app" | "focus_window") => {
+                    "focus_window" => {
+                        let matched_title = match self.wait(native::focus_window(&target)).await? {
+                            native::FocusOutcome::Focused(title) => title,
+                            native::FocusOutcome::Ambiguous(reason) => {
+                                return Ok(ResultMsg::Failed(reason));
+                            }
+                        };
+                        predicate = Some(OsPredicate::WindowTitleContains(
+                            matched_title.unwrap_or(target),
+                        ));
+                        let receipt = Receipt {
+                            observation_id: id,
+                            started_at,
+                            completed_at: Instant::now(),
+                        };
+                        (receipt, None)
+                    }
+                    name @ ("open_url" | "launch_app") => {
                         self.wait(native::launch(name, &target)).await?;
-                        if name == "focus_window" {
-                            predicate = Some(OsPredicate::WindowTitleContains(target));
-                        }
                         let receipt = Receipt {
                             observation_id: id,
                             started_at,
