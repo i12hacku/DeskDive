@@ -994,3 +994,71 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
         }
     }
 }
+
+#[tokio::test]
+async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
+    use deskdive::desktop::{CaptureRequest, DesktopBackend};
+    // Issue #106: a primary monitor narrower than the virtual desktop.
+    let display = |id: &str, x, width| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y: 0,
+            width,
+            height: 100,
+        },
+        scale_factor: 1.0,
+        primary: x == 0,
+        work_area: None,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![display("A", 0, 200), display("B", 200, 300)]).unwrap(),
+    );
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+    let pointer = || async {
+        let whole = desktop.observe(CaptureRequest::default()).await.unwrap();
+        let point = whole.pointer.expect("pointer on the desktop").point;
+        point.to_pixel(whole.bounds).unwrap()
+    };
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    let observed = exchange(
+        &control,
+        &[call(1, "desktop_observe", json!({"monitor_id":"A"}))],
+    )
+    .await;
+    assert!(observed[0]["result"].is_object(), "{observed:?}");
+    let moved = exchange(
+        &control,
+        &[call(
+            2,
+            "desktop_act",
+            json!({"action":{"move":{"target":target}}}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        moved[0]["result"]["structuredContent"]["status"], "executed",
+        "{moved:?}"
+    );
+    let after_move = pointer().await;
+    exchange(
+        &control,
+        &[call(3, "desktop_observe", json!({"monitor_id":"A"}))],
+    )
+    .await;
+    let clicked = exchange(
+        &control,
+        &[call(
+            4,
+            "desktop_act",
+            json!({"action":{"click":{"target":target,"button":"left","count":1}}}),
+        )],
+    )
+    .await;
+    let status = &clicked[0]["result"]["structuredContent"]["status"];
+    assert!(status == "executed" || status == "verified", "{clicked:?}");
+    let after_click = pointer().await;
+    assert_eq!(after_click, (100, 50), "click maps on monitor A");
+    assert_eq!(after_move, after_click, "move and click map the same point");
+}
