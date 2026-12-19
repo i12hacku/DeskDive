@@ -8,6 +8,10 @@ pub struct FocusCandidate {
     pub id: String,
     pub title: String,
     pub app: Option<String>,
+    /// Platform window class name when distinct from `app` (for example Win32
+    /// `MozillaWindowClass` alongside `firefox.exe`, preserving compatibility
+    /// with `Observation.active_window.app` on Windows).
+    pub class: Option<String>,
 }
 
 impl From<&WindowInfo> for FocusCandidate {
@@ -16,6 +20,7 @@ impl From<&WindowInfo> for FocusCandidate {
             id: window.id.clone(),
             title: window.title.clone(),
             app: window.app.clone(),
+            class: None,
         }
     }
 }
@@ -49,14 +54,20 @@ fn app_matches(app: &str, target: &str) -> bool {
     if app.eq_ignore_ascii_case(target) {
         return true;
     }
-    if let Some(stem) = strip_exe_suffix(app)
-        && stem.eq_ignore_ascii_case(target)
-    {
-        return true;
+    if let Some(stem) = strip_exe_suffix(app) {
+        // Windows executables (for example `Acme.Editor.Helper.exe`) match only
+        // by full executable name or full stem — never by X11 dot segments.
+        return stem.eq_ignore_ascii_case(target);
     }
-    // X11 WM_CLASS is often "instance.Class" (e.g. "rustgis.RustGIS").
-    app.split('.')
-        .any(|segment| !segment.is_empty() && segment.eq_ignore_ascii_case(target))
+    // X11 WM_CLASS is formatted as two dot-separated tokens: "instance.Class"
+    // (for example "rustgis.RustGIS" or "Navigator.firefox").
+    if let Some((instance, class)) = app.split_once('.')
+        && !class.contains('.')
+    {
+        return (!instance.is_empty() && instance.eq_ignore_ascii_case(target))
+            || (!class.is_empty() && class.eq_ignore_ascii_case(target));
+    }
+    false
 }
 
 fn title_suffix_matches(title: &str, target: &str) -> bool {
@@ -71,8 +82,8 @@ fn title_suffix_matches(title: &str, target: &str) -> bool {
     false
 }
 
-/// Rank visible window candidates so an exact ID/title, app/process name, or
-/// title suffix wins over incidental substring matches (for example another
+/// Rank visible window candidates so an exact ID/title, app/process/class name,
+/// or title suffix wins over incidental substring matches (for example another
 /// app whose title mentions the target), and ties at the best tier are
 /// reported as ambiguous.
 pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> FocusMatch<'a> {
@@ -94,6 +105,10 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
             .app
             .as_deref()
             .is_some_and(|app| app_matches(app, target))
+            || candidate
+                .class
+                .as_deref()
+                .is_some_and(|class| class.trim().eq_ignore_ascii_case(target))
         {
             Some(1)
         } else if !title.is_empty() && title_suffix_matches(title, target) {
@@ -103,6 +118,10 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
                 .app
                 .as_deref()
                 .is_some_and(|app| app.to_lowercase().contains(&needle))
+            || candidate
+                .class
+                .as_deref()
+                .is_some_and(|class| class.to_lowercase().contains(&needle))
         {
             Some(3)
         } else {
@@ -140,7 +159,7 @@ pub fn format_ambiguous(target: &str, matches: &[&FocusCandidate]) -> String {
     let listed: Vec<String> = matches
         .iter()
         .take(5)
-        .map(|candidate| format!("\"{}\"", candidate.title))
+        .map(|candidate| format!("\"{}\" (id: {})", candidate.title, candidate.id))
         .collect();
     let extra = if matches.len() > 5 {
         format!(" (+{} more)", matches.len() - 5)
@@ -148,7 +167,7 @@ pub fn format_ambiguous(target: &str, matches: &[&FocusCandidate]) -> String {
         String::new()
     };
     format!(
-        "Ambiguous focus_window target \"{target}\"; matching windows: {}{extra}. Pass a more exact window title.",
+        "Ambiguous focus_window target \"{target}\"; matching windows: {}{extra}. Pass a more exact window title or window ID.",
         listed.join(", ")
     )
 }
@@ -204,6 +223,7 @@ pub fn parse_wmctrl_list(output: &str) -> Vec<FocusCandidate> {
                 id: normalize_x11_window_id(raw_id),
                 title: title.to_string(),
                 app: (wm_class != "N/A").then(|| wm_class.to_string()),
+                class: None,
             })
         })
         .collect()
@@ -212,6 +232,15 @@ pub fn parse_wmctrl_list(output: &str) -> Vec<FocusCandidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(id: &str, title: &str, app: Option<&str>, class: Option<&str>) -> FocusCandidate {
+        FocusCandidate {
+            id: id.into(),
+            title: title.into(),
+            app: app.map(str::to_owned),
+            class: class.map(str::to_owned),
+        }
+    }
 
     #[test]
     fn executable_basename_extracts_windows_and_posix_process_names() {
@@ -237,16 +266,18 @@ mod tests {
     #[test]
     fn focus_window_ranks_realistic_windows_process_metadata_above_substrings() {
         let browser_candidates = vec![
-            FocusCandidate {
-                id: "0x1001".into(),
-                title: "Debugging chrome focus bug".into(),
-                app: Some("WindowsTerminal.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x1002".into(),
-                title: "Docs - Google Chrome".into(),
-                app: Some("chrome.exe".into()),
-            },
+            candidate(
+                "0x1001",
+                "Debugging chrome focus bug",
+                Some("WindowsTerminal.exe"),
+                Some("CASCADIA_HOSTING_WINDOW_CLASS"),
+            ),
+            candidate(
+                "0x1002",
+                "Docs - Google Chrome",
+                Some("chrome.exe"),
+                Some("Chrome_WidgetWin_1"),
+            ),
         ];
         assert_eq!(
             pick_focus_window(&browser_candidates, "chrome"),
@@ -254,16 +285,13 @@ mod tests {
         );
 
         let rustgis_candidates = vec![
-            FocusCandidate {
-                id: "0x2001".into(),
-                title: "Working on RustGIS bug - Visual Studio Code".into(),
-                app: Some("Code.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x2002".into(),
-                title: "Workspace".into(),
-                app: Some("RustGIS.exe".into()),
-            },
+            candidate(
+                "0x2001",
+                "Working on RustGIS bug - Visual Studio Code",
+                Some("Code.exe"),
+                Some("Chrome_WidgetWin_1"),
+            ),
+            candidate("0x2002", "Workspace", Some("RustGIS.exe"), Some("eframe")),
         ];
         assert_eq!(
             pick_focus_window(&rustgis_candidates, "RustGIS"),
@@ -272,23 +300,72 @@ mod tests {
     }
 
     #[test]
+    fn windows_executable_does_not_split_on_dots_for_tier1_app_match() {
+        let candidates = vec![
+            candidate(
+                "0x1",
+                "Helper Status",
+                Some("Acme.Editor.Helper.exe"),
+                Some("HelperWindow"),
+            ),
+            candidate(
+                "0x2",
+                "Notes - Editor",
+                Some("writer.exe"),
+                Some("WriterMain"),
+            ),
+        ];
+        // Full executable stem is "Acme.Editor.Helper", not "Editor", so
+        // the Tier 2 title suffix on "Notes - Editor" wins over the Tier 3
+        // app-name substring in "Acme.Editor.Helper.exe".
+        assert_eq!(
+            pick_focus_window(&candidates, "Editor"),
+            FocusMatch::Unique(&candidates[1])
+        );
+        // Full executable stem and full executable name still match at Tier 1.
+        assert_eq!(
+            pick_focus_window(&candidates, "Acme.Editor.Helper"),
+            FocusMatch::Unique(&candidates[0])
+        );
+        assert_eq!(
+            pick_focus_window(&candidates, "Acme.Editor.Helper.exe"),
+            FocusMatch::Unique(&candidates[0])
+        );
+    }
+
+    #[test]
+    fn windows_candidates_preserve_class_name_matching_alongside_executable_name() {
+        let candidates = vec![
+            candidate(
+                "0x1",
+                "Docs - Mozilla Firefox",
+                Some("firefox.exe"),
+                Some("MozillaWindowClass"),
+            ),
+            candidate(
+                "0x2",
+                "Terminal",
+                Some("WindowsTerminal.exe"),
+                Some("CASCADIA_HOSTING_WINDOW_CLASS"),
+            ),
+        ];
+        // Both executable stem and observed Win32 class name match Firefox at Tier 1.
+        assert_eq!(
+            pick_focus_window(&candidates, "firefox"),
+            FocusMatch::Unique(&candidates[0])
+        );
+        assert_eq!(
+            pick_focus_window(&candidates, "MozillaWindowClass"),
+            FocusMatch::Unique(&candidates[0])
+        );
+    }
+
+    #[test]
     fn focus_window_prefers_exact_title_over_app_and_app_over_suffix_and_substring() {
         let candidates = vec![
-            FocusCandidate {
-                id: "0x1".into(),
-                title: "Notes - RustGIS".into(),
-                app: Some("notepad.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x2".into(),
-                title: "Workspace".into(),
-                app: Some("RustGIS.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x3".into(),
-                title: "RustGIS notes".into(),
-                app: Some("WindowsTerminal.exe".into()),
-            },
+            candidate("0x1", "Notes - RustGIS", Some("notepad.exe"), None),
+            candidate("0x2", "Workspace", Some("RustGIS.exe"), Some("eframe")),
+            candidate("0x3", "RustGIS notes", Some("WindowsTerminal.exe"), None),
         ];
         assert_eq!(
             pick_focus_window(&candidates, "RustGIS"),
@@ -298,18 +375,9 @@ mod tests {
             pick_focus_window(&candidates, "Notes - RustGIS"),
             FocusMatch::Unique(&candidates[0])
         );
-        // Suffix beats incidental substring when no exact title or app matches.
         let suffix_vs_substring = vec![
-            FocusCandidate {
-                id: "0x4".into(),
-                title: "Editor tips".into(),
-                app: Some("chrome.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x5".into(),
-                title: "Notes - Editor".into(),
-                app: Some("notepad.exe".into()),
-            },
+            candidate("0x4", "Editor tips", Some("chrome.exe"), None),
+            candidate("0x5", "Notes - Editor", Some("notepad.exe"), None),
         ];
         assert_eq!(
             pick_focus_window(&suffix_vs_substring, "Editor"),
@@ -318,60 +386,45 @@ mod tests {
     }
 
     #[test]
-    fn focus_window_tier3_matches_substring_in_title_or_app_name() {
+    fn focus_window_tier3_matches_substring_in_title_app_or_class_name() {
         let candidates = vec![
-            FocusCandidate {
-                id: "0x1".into(),
-                title: "Inbox".into(),
-                app: Some("thunderbird.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x2".into(),
-                title: "Untitled".into(),
-                app: Some("notepad.exe".into()),
-            },
+            candidate(
+                "0x1",
+                "Inbox",
+                Some("thunderbird.exe"),
+                Some("MozillaMailClass"),
+            ),
+            candidate("0x2", "Untitled", Some("notepad.exe"), Some("Notepad")),
         ];
         assert_eq!(
             pick_focus_window(&candidates, "thunder"),
             FocusMatch::Unique(&candidates[0])
         );
+        assert_eq!(
+            pick_focus_window(&candidates, "MozillaMail"),
+            FocusMatch::Unique(&candidates[0])
+        );
     }
 
     #[test]
-    fn focus_window_reports_ambiguity_when_multiple_windows_tie_at_best_tier() {
-        let suffix_tie = vec![
-            FocusCandidate {
-                id: "0x1".into(),
-                title: "Doc A - Editor".into(),
-                app: Some("editor.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x2".into(),
-                title: "Doc B - Editor".into(),
-                app: Some("editor.exe".into()),
-            },
+    fn focus_window_reports_ambiguity_with_candidate_ids_when_windows_tie() {
+        let identical_titles = vec![
+            candidate("0x10", "Untitled", Some("notepad.exe"), Some("Notepad")),
+            candidate("0x20", "Untitled", Some("notepad.exe"), Some("Notepad")),
         ];
-        match pick_focus_window(&suffix_tie, "Editor") {
+        match pick_focus_window(&identical_titles, "Untitled") {
             FocusMatch::Ambiguous(matches) => {
                 assert_eq!(matches.len(), 2);
-                let message = format_ambiguous("Editor", &matches);
-                assert!(message.contains("Doc A - Editor"), "{message}");
-                assert!(message.contains("Doc B - Editor"), "{message}");
+                let message = format_ambiguous("Untitled", &matches);
+                assert!(message.contains("\"Untitled\" (id: 0x10)"), "{message}");
+                assert!(message.contains("\"Untitled\" (id: 0x20)"), "{message}");
             }
             other => panic!("expected Ambiguous, got {other:?}"),
         }
 
         let substring_tie = vec![
-            FocusCandidate {
-                id: "0x3".into(),
-                title: "Editor tips - Browser".into(),
-                app: Some("chrome.exe".into()),
-            },
-            FocusCandidate {
-                id: "0x4".into(),
-                title: "Editor guide - Browser".into(),
-                app: Some("chrome.exe".into()),
-            },
+            candidate("0x3", "Editor tips - Browser", Some("chrome.exe"), None),
+            candidate("0x4", "Editor guide - Browser", Some("chrome.exe"), None),
         ];
         assert!(matches!(
             pick_focus_window(&substring_tie, "Editor"),
@@ -395,26 +448,27 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
-                FocusCandidate {
-                    id: "42".into(),
-                    title: "My   Window\tTitle  ".into(),
-                    app: Some("rustgis.RustGIS".into()),
-                },
-                FocusCandidate {
-                    id: "67108871".into(),
-                    title: "Top Panel".into(),
-                    app: None,
-                },
-                FocusCandidate {
-                    id: "100".into(),
-                    title: "   Leading  and\ttabbed".into(),
-                    app: Some("Navigator.firefox".into()),
-                },
+                candidate("42", "My   Window\tTitle  ", Some("rustgis.RustGIS"), None),
+                candidate("67108871", "Top Panel", None, None),
+                candidate(
+                    "100",
+                    "   Leading  and\ttabbed",
+                    Some("Navigator.firefox"),
+                    None,
+                ),
             ]
         );
         assert_eq!(
             pick_focus_window(&parsed, "42"),
             FocusMatch::Unique(&parsed[0])
+        );
+        assert_eq!(
+            pick_focus_window(&parsed, "RustGIS"),
+            FocusMatch::Unique(&parsed[0])
+        );
+        assert_eq!(
+            pick_focus_window(&parsed, "firefox"),
+            FocusMatch::Unique(&parsed[2])
         );
         assert_eq!(
             pick_focus_window(&parsed, "My   Window\tTitle"),

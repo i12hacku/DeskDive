@@ -282,7 +282,7 @@ impl Driver for FakeDesktop {
         state.active_window = Some(WindowInfo {
             id: chosen.id.clone(),
             title: chosen.title.clone(),
-            app: chosen.app.clone(),
+            app: chosen.class.clone().or_else(|| chosen.app.clone()),
             editable: None,
             bounds: Some(bounds),
         });

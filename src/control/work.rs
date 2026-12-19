@@ -424,6 +424,7 @@ impl Work {
                 ));
             }
         }
+        let had_cached_before = self.last.is_some();
         let mut before = if instant && matches!(update, Update::Ready(Action::Key { .. })) {
             let fresh = if pin.is_some() {
                 self.before().await?
@@ -439,7 +440,7 @@ impl Work {
         } else {
             self.before().await?
         };
-        let id = before.observation_id;
+        let mut id = before.observation_id;
         let started_at = Instant::now();
         let mut predicate = None;
         let mut resolved_window_id: Option<String> = None;
@@ -471,13 +472,22 @@ impl Work {
                                     if before.active_window.as_ref().is_some_and(|active| {
                                         active.id.eq_ignore_ascii_case(&chosen.id)
                                     }) {
-                                        return Ok(ResultMsg::Verified(Evidence {
-                                            observation_id: id,
-                                            verdict: Verdict::Confirmed {
-                                                reason: "Window already focused".into(),
-                                            },
-                                            elapsed: started_at.elapsed(),
-                                        }));
+                                        if had_cached_before {
+                                            before =
+                                                self.capture(self.capture_request.clone()).await?;
+                                            id = before.observation_id;
+                                        }
+                                        if before.active_window.as_ref().is_some_and(|active| {
+                                            active.id.eq_ignore_ascii_case(&chosen.id)
+                                        }) {
+                                            return Ok(ResultMsg::Verified(Evidence {
+                                                observation_id: id,
+                                                verdict: Verdict::Confirmed {
+                                                    reason: "Window already focused".into(),
+                                                },
+                                                elapsed: started_at.elapsed(),
+                                            }));
+                                        }
                                     }
                                     let activated = self
                                         .wait(self.desktop.focus_window_by_id(&chosen.id))
@@ -487,9 +497,6 @@ impl Work {
                                             .await?;
                                     }
                                     resolved_window_id = Some(chosen.id.clone());
-                                    predicate = Some(OsPredicate::WindowTitleContains(
-                                        chosen.title.clone(),
-                                    ));
                                 }
                                 crate::desktop::FocusMatch::Ambiguous(matches) => {
                                     return Ok(ResultMsg::Failed(
@@ -505,13 +512,19 @@ impl Work {
                             }
                         } else {
                             if native::focused(&before, &target) {
-                                return Ok(ResultMsg::Verified(Evidence {
-                                    observation_id: id,
-                                    verdict: Verdict::Confirmed {
-                                        reason: "Window already focused".into(),
-                                    },
-                                    elapsed: started_at.elapsed(),
-                                }));
+                                if had_cached_before {
+                                    before = self.capture(self.capture_request.clone()).await?;
+                                    id = before.observation_id;
+                                }
+                                if native::focused(&before, &target) {
+                                    return Ok(ResultMsg::Verified(Evidence {
+                                        observation_id: id,
+                                        verdict: Verdict::Confirmed {
+                                            reason: "Window already focused".into(),
+                                        },
+                                        elapsed: started_at.elapsed(),
+                                    }));
+                                }
                             }
                             self.wait(native::launch("focus_window", &target)).await?;
                             predicate = Some(OsPredicate::WindowTitleContains(target));

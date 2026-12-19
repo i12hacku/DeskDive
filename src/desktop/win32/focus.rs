@@ -90,12 +90,14 @@ fn enumerate_visible_windows() -> Vec<FocusCandidate> {
                 return 1;
             }
             let title = String::from_utf16_lossy(&title_buf[..written as usize]);
-            let app = window_process_name(hwnd).or_else(|| window_class(hwnd));
+            let app = window_process_name(hwnd);
+            let class = window_class(hwnd);
             let out = &mut *(data as *mut Vec<FocusCandidate>);
             out.push(FocusCandidate {
                 id: format!("{hwnd:p}"),
                 title,
                 app,
+                class,
             });
         }
         1
@@ -135,6 +137,11 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(DesktopError::Cancelled);
+    }
+    unsafe {
         if SetForegroundWindow(hwnd) == 0 {
             return Err(DesktopError::Backend(format!(
                 "focus_window failed: could not activate window {id}"

@@ -533,18 +533,22 @@ impl Driver for X11Desktop {
         self.capabilities
     }
     async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
-        let Ok(output) = tokio::process::Command::new("wmctrl")
+        let output = tokio::process::Command::new("wmctrl")
             .arg("-lx")
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .output()
             .await
-        else {
-            return Ok(None);
-        };
+            .map_err(|err| DesktopError::Unavailable(format!("wmctrl -lx failed: {err}")))?;
         if !output.status.success() {
-            return Ok(None);
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let message = if detail.is_empty() {
+                format!("wmctrl -lx failed: {}", output.status)
+            } else {
+                format!("wmctrl -lx failed ({}): {detail}", output.status)
+            };
+            return Err(DesktopError::Backend(message));
         }
         Ok(Some(crate::desktop::focus::parse_wmctrl_list(
             &String::from_utf8_lossy(&output.stdout),
